@@ -1,0 +1,36 @@
+# Web Framework & Core
+fastapi>=0.110.0
+uvicorn[standard]>=0.28.0
+pydantic>=2.6.0
+pydantic-settings>=2.2.0
+
+# Database & Spatial (PostgreSQL / PostGIS)
+sqlalchemy>=2.0.28
+asyncpg>=0.29.0
+geoalchemy2>=0.14.0
+shapely>=2.0.0
+
+# Real-Time & Caching
+redis>=5.0.0
+
+# HTTP Client (for OSRM API calls)
+httpx>=0.27.0
+polyline>=2.0.0
+
+# Migration & Database Management
+alembic>=1.13.0
+
+# Testing
+pytest>=8.0.0
+pytest-asyncio>=0.23.0
+sqlalchemy[asyncio]
+
+apscheduler
+requests
+numpy>=1.26.0
+alphashape>=1.2.0
+pyproj>=3.6.0
+pytz>=2024.1
+exifread
+tzdata
+asyncio

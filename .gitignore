@@ -1,0 +1,30 @@
+# Secrets and environment variables
+.env
+.env.*
+!.env.example
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Virtual environment folders in project root
+venv/
+.venv/
+env/
+Lib/
+Scripts/
+Include/
+pyvenv.cfg
+
+# Ignore everything inside .tracking_service except graph
+.tracking_service/*
+!.tracking_service/graph/
+!.tracking_service/graph/**
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
