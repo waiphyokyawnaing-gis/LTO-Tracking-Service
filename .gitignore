@@ -23,6 +23,15 @@ pyvenv.cfg
 !.tracking_service/graph/
 !.tracking_service/graph/**
 
+# Docker
+Dockerfile
+docker-compose.yml
+docker-compose.yaml
+.dockerignore
+
+# Environment files
+.env
+
 # IDE and OS files
 .vscode/
 .idea/
