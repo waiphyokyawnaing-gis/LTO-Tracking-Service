@@ -1,17 +1,15 @@
 from datetime import datetime, timedelta, time
+from typing import List
 from zoneinfo import ZoneInfo
 import logging
-
 from fastapi import HTTPException
-from sqlalchemy import select, desc
+from sqlalchemy import select, desc, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
-
 from app.models.tracking import TrackingCurrent, TrackingHistory
-from app.schemas.tracking import BatchLocationUpdateSchema
+from app.schemas.tracking import BatchLocationUpdateSchema, TrackingSummaryResponse
 from app.services.websocket_manager import ws_manager
-
 from app.repositories.tracking_repo.tracking_repository import TrackingRepository
 from app.services.distance_service import DistanceService
 from app.route_engines.osrm_services import OSRMService
@@ -22,36 +20,14 @@ from app.core.constants import (
     TrackingMovementStatus
 )
 from app.config import settings
+from app.utils.datetime import to_myanmar_naive
+
 
 logger = logging.getLogger(__name__)
 
-MYANMAR_TZ = ZoneInfo("Asia/Yangon")
+TIMEZONE = ZoneInfo(settings.TIMEZONE)  # Use configured timezone
 
-
-def to_myanmar_naive(dt: datetime) -> datetime:
-    """
-    Convert datetime to Myanmar local time.
-
-    Aware datetime:
-        Convert to Asia/Yangon.
-
-    Naive datetime:
-        Assume it is already Myanmar local time.
-
-    Database:
-        Store without timezone information.
-    """
-
-    if dt.tzinfo is None:
-        return dt
-
-    return (
-        dt.astimezone(MYANMAR_TZ)
-        .replace(tzinfo=None)
-    )
-
-
-class TrackingPointService:
+class TrackingService:
 
     def __init__(self, db: AsyncSession):
 
@@ -104,7 +80,7 @@ class TrackingPointService:
                 key=lambda x: x["dtTracked"]
             )
 
-            now = datetime.now(MYANMAR_TZ).replace(
+            now = datetime.now(TIMEZONE).replace(
                 tzinfo=None
             )
 
@@ -607,3 +583,178 @@ class TrackingPointService:
                 status_code=500,
                 detail="Unexpected error while processing tracking updates."
             )
+
+    
+
+
+    def __init__(self, db: AsyncSession):
+        self.db = db
+
+    # =========================================================
+    # CURRENT LOCATIONS
+    # =========================================================
+
+    @staticmethod
+    async def get_current_locations(
+        db: AsyncSession,
+    ) -> List[TrackingCurrent]:
+
+        result = await db.execute(
+            select(TrackingCurrent)
+        )
+
+        locations = list(result.scalars().all())
+
+        # Database already stores Myanmar local time.
+        # No timezone conversion is required.
+
+        return locations
+
+    # =========================================================
+    # CURRENT LOCATION BY LTO
+    # =========================================================
+
+    @staticmethod
+    async def get_current_by_id(
+        db: AsyncSession,
+        lto_id: int,
+    ) -> TrackingCurrent | None:
+
+        result = await db.execute(
+            select(TrackingCurrent)
+            .where(
+                TrackingCurrent.personTracked == lto_id
+            )
+        )
+
+        return result.scalar_one_or_none()
+
+    # =========================================================
+    # HISTORY
+    # =========================================================
+
+    @staticmethod
+    async def get_history(
+        db: AsyncSession,
+        lto_id: int,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> List[TrackingHistory]:
+
+        # Normalize API input to Myanmar local naive datetime.
+        start_time = to_myanmar_naive(start_time)
+        end_time = to_myanmar_naive(end_time)
+
+        query = (
+            select(TrackingHistory)
+            .where(
+                and_(
+                    TrackingHistory.personTracked == lto_id,
+                    TrackingHistory.dtTracked >= start_time,
+                    TrackingHistory.dtTracked <= end_time,
+                )
+            )
+            .order_by(
+                TrackingHistory.dtTracked.asc()
+            )
+        )
+
+        result = await db.execute(query)
+
+        location_history = list(result.scalars().all())
+
+        for location in location_history:
+
+            if location.movement_status is not None:
+                location.movement_status = (
+                    TrackingMovementStatus(
+                        location.movement_status
+                    ).value
+                )
+
+        return location_history
+
+    # =========================================================
+    # SUMMARY
+    # =========================================================
+
+    @staticmethod
+    async def get_summary(
+        db: AsyncSession,
+        lto_id: int,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> TrackingSummaryResponse:
+
+        points = await TrackingService.get_history(
+            db,
+            lto_id,
+            start_time,
+            end_time,
+        )
+
+        if not points:
+            return TrackingSummaryResponse(
+                lto_id=lto_id,
+                total_distance_meters=0,
+                moving_time_seconds=0,
+                stopped_time_seconds=0,
+                point_count=0,
+                average_speed_kmh=0,
+                max_speed_kmh=0,
+            )
+
+        total_dist = 0.0
+        moving_time = 0.0
+        stopped_time = 0.0
+
+        speeds = [
+            p.device_speed
+            for p in points
+            if p.device_speed is not None
+        ]
+
+        # -----------------------------------------------------
+        # Calculate distance and time
+        # -----------------------------------------------------
+
+        for i in range(1, len(points)):
+
+            p1 = points[i - 1]
+            p2 = points[i]
+
+            dist = DistanceService.haversine_meters(
+                p1.trackingLatitude,
+                p1.trackingLongitude,
+                p2.trackingLatitude,
+                p2.trackingLongitude,
+            )
+
+            dt = (
+                p2.dtTracked - p1.dtTracked
+            ).total_seconds()
+
+            if dt < 0:
+                continue
+
+            total_dist += dist
+
+            speed = p2.device_speed or 0.0
+
+            if speed > 2.0:
+                moving_time += dt
+            else:
+                stopped_time += dt
+
+        return TrackingSummaryResponse(
+            lto_id=lto_id,
+            total_distance_meters=round(total_dist, 2),
+            moving_time_seconds=round(moving_time, 2),
+            stopped_time_seconds=round(stopped_time, 2),
+            point_count=len(points),
+            average_speed_kmh=(
+                round(sum(speeds) / len(speeds), 2)
+                if speeds else 0.0
+            ),
+            max_speed_kmh=max(speeds) if speeds else 0.0,
+        )

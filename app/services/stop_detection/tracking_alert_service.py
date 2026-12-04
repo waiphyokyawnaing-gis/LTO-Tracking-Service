@@ -8,6 +8,8 @@ from app.repositories.stop_repo.tracking_alert_repository import TrackingAlertRe
 from app.core.constants import AlertType, AlertSeverity, AlertStatus
 from app.config import settings
 
+TIMEZONE = ZoneInfo(settings.TIMEZONE)  # Use configured timezone
+
 class TrackingAlertService:
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -29,63 +31,58 @@ class TrackingAlertService:
 
     async def check_offline_ltos(self):
         """Executed by 5-minute scheduler."""
-        now_utc = datetime.now(UTC)
-        now_mmt = now_utc.astimezone(ZoneInfo("Asia/Yangon"))
+
+        now_mmt = datetime.now(TIMEZONE).replace(tzinfo=None)
 
         # -----------------------------------------------------------------
         # Timezone-aware 18:00 PM Cutoff Check
         # -----------------------------------------------------------------
         if now_mmt.hour >= settings.WORK_END_HOUR:
-            await self._auto_close_eod_alerts(now_utc)
+            await self._auto_close_eod_alerts(now_mmt)
             return
 
         all_current = await self.current_repo.get_all_current()
 
         for record in all_current:
-            offline_seconds = int((now_utc - record.updated_at).total_seconds())
+            offline_seconds = int((now_mmt - record.updatedAt).total_seconds())
             level = self.calculate_alert_level(offline_seconds)
 
-            open_alert = await self.alert_repo.get_open_alert(record.lto_id)
+            open_alert = await self.alert_repo.get_open_alert(record.personTracked)
 
             if level:
                 alert_type, severity = level
                 if not open_alert:
                     await self.alert_repo.create_alert(
-                        lto_id=record.lto_id,
-                        alert_type=alert_type,
+                        personTracked=record.personTracked,
+                        alertType=alert_type,
                         severity=severity,
-                        start_time=record.updated_at,
+                        startTime=record.updatedAt,
                         duration_sec=offline_seconds,
-                        lat=record.current_latitude,
-                        lon=record.current_longitude
+                        latitude=record.currentLatitude,
+                        longitude=record.currentLongitude,
+                        status=AlertStatus.OPEN.value,
+                        eventType="OFFLINE",
                     )
                 else:
                     await self.alert_repo.update_alert(
                         alert=open_alert,
-                        alert_type=alert_type,
+                        alertType=alert_type,
                         severity=severity,
                         duration_sec=offline_seconds
                     )
 
         await self.db.commit()
-
-    # async def _auto_close_eod_alerts(self, now_utc: datetime):
-    #     open_alerts = await self.alert_repo.get_all_open_alerts()
-    #     for alert in open_alerts:
-    #         await self.alert_repo.close_alert(alert, now_utc, status=AlertStatus.AUTO_CLOSED_EOD.value)
-    #     if open_alerts:
-    #         await self.db.commit()
     
-    async def _auto_close_eod_alerts(self, now_utc: datetime):
+    async def _auto_close_eod_alerts(self, now_mmt: datetime):
         open_alerts = await self.alert_repo.get_all_open_alerts()
 
         for alert in open_alerts:
-            duration_sec = int((now_utc - alert.start_time).total_seconds())
+            duration_sec = int((now_mmt - alert.start_time).total_seconds())
 
             if duration_sec >= 120 * 60:
                 await self.alert_repo.close_alert(
                     alert,
-                    now_utc,
+                    now_mmt,
                     status=AlertStatus.AUTO_CLOSED_EOD.value
                 )
 

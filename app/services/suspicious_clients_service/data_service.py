@@ -3,8 +3,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.suspicious_clients import LTOSuspiciousClient 
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
+from app.config import settings
 
-MYANMAR_TZ = ZoneInfo("Asia/Yangon")
+TIMEZONE = ZoneInfo(settings.TIMEZONE)  # Use configured timezone
 
 
 class SuspiciousClientService:
@@ -67,7 +68,7 @@ class SuspiciousClientService:
         if not records:
             return []
 
-        now = datetime.now(MYANMAR_TZ).replace(tzinfo=None)
+        now = datetime.now(TIMEZONE).replace(tzinfo=None)
 
         for record in records:
             record.reviewStatus = review_status

@@ -1,18 +1,27 @@
+import asyncio
+from datetime import date, datetime, time, timedelta
+from inspect import isawaitable
 import logging
-from datetime import datetime, date, time, timedelta, timezone
 from zoneinfo import ZoneInfo
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.repositories.tracking_repo.tracking_repository import TrackingRepository, select
-from app.repositories.stop_repo.stop_repository import StopRepository
-from app.models.stops import Stop
-from app.models.field_visit import FieldVisit
 from app.config import settings
-from app.services.distance_service import DistanceService
+from app.core.constants import StopStatus, TrackingMovementStatus
+from app.models.field_visit import FieldVisit
+from app.models.stops import LitDelayOfflineTracking
+from app.repositories.stop_repo.stop_repository import StopRepository
+from app.repositories.tracking_repo.tracking_repository import TrackingRepository
 from app.route_engines.osrm_services import OSRMService
-from app.core.constants import TrackingMovementStatus, StopStatus
-
+from app.schemas.suspicious_client import SuspiciousClientDetectRequest
+from app.services.distance_service import DistanceService
+from app.services.suspicious_clients_service.suspicious_client import (
+    SuspiciousClientDetectionService,
+)
+from app.utils.datetime import to_myanmar_naive, get_myanmar_day_range
 
 logger = logging.getLogger(__name__)
+
+TIMEZONE = ZoneInfo(settings.TIMEZONE)  # Use the timezone from settings
 
 
 class StopDetectionService:
@@ -22,35 +31,32 @@ class StopDetectionService:
         self.history_repo = TrackingRepository(db)
         self.stop_repo = StopRepository(db)
         self.distance_service = DistanceService()
-        self.osrm_service = OSRMService()  # Initialize OSRMService
+        self.osrm_service = OSRMService()
+        self.suspicious_service = SuspiciousClientDetectionService(db)
+
+    @staticmethod
+    def _get_person_id(point) -> int:
+        return getattr(point, "personTracked", None) or getattr(point, "personTracked")
 
     async def _build_stop_result(
         self,
-        lto_id: int,
+        personTracked: int,
         anchor,
         points: list,
     ) -> dict | None:
         """
         Build a stop result without writing to the database.
         """
-
         if anchor is None or not points:
             return None
 
         end_point = points[-1]
 
-        start_time = anchor.recorded_at
-        end_time = end_point.recorded_at
+        start_time = anchor.dtTracked
+        end_time = end_point.dtTracked
 
-        duration_sec = int(
-            (
-                end_time - start_time
-            ).total_seconds()
-        )
-
-        threshold_sec = (
-            settings.STOP_MIN_THRESHOLD_MINUTES * 60
-        )
+        duration_sec = int((end_time - start_time).total_seconds())
+        threshold_sec = settings.STOP_MIN_THRESHOLD_MINUTES * 60
 
         if duration_sec < threshold_sec:
             return None
@@ -58,7 +64,6 @@ class StopDetectionService:
         # =============================================================
         # VALIDATE
         # =============================================================
-
         is_stationary = await self._validate_stationary_sequence(
             anchor=anchor,
             points=points,
@@ -70,49 +75,49 @@ class StopDetectionService:
         # =============================================================
         # AVERAGE STOP LOCATION
         # =============================================================
-
-        avg_lat = (
-            sum(
-                p.tracking_latitude
-                for p in points
-            )
-            / len(points)
-        )
-
-        avg_lon = (
-            sum(
-                p.tracking_longitude
-                for p in points
-            )
-            / len(points)
-        )
-
-        # =============================================================
-        # RESULT
-        # =============================================================
+        avg_lat = sum(p.trackingLatitude for p in points) / len(points)
+        avg_lon = sum(p.trackingLongitude for p in points) / len(points)
 
         return {
-            "lto_id": lto_id,
-
-            "start_time": start_time,
-            "end_time": end_time,
-
+            "personTracked": personTracked,
+            "startTime": start_time,
+            "endTime": end_time,
             "duration_sec": duration_sec,
-            "duration_min": round(
-                duration_sec / 60,
-                2,
-            ),
-
-            "start_tracking_id": anchor.tracking_id,
-            "end_tracking_id": end_point.tracking_id,
-
-            "first_str_tracking_id": points[0].tracking_id,
-
+            "duration_min": round(duration_sec / 60, 2),
+            "startTrackingId": anchor.trackingId,
+            "endTrackingId": end_point.trackingId,
+            "first_str_tracking_id": points[0].trackingId,
             "latitude": avg_lat,
             "longitude": avg_lon,
-
             "point_count": len(points),
         }
+
+    async def _validate_stationary_sequence(
+        self,
+        anchor,
+        points: list,
+    ) -> bool:
+        for point in points:
+            distance = self.distance_service.haversine_meters(
+                anchor.trackingLatitude,
+                anchor.trackingLongitude,
+                point.trackingLatitude,
+                point.trackingLongitude,
+            )
+
+            duration_sec = int((point.dtTracked - anchor.dtTracked).total_seconds())
+            speed_kmh = 0.0
+
+            if duration_sec > 0:
+                speed_kmh = (distance / 1000.0) / (duration_sec / 3600.0)
+
+            if (
+                distance > settings.STOP_MAX_DRIFT_METERS
+                or speed_kmh > settings.STOP_MAX_SPEED_KMH
+            ):
+                return False
+
+        return True
 
     async def _get_road_distance(
         self,
@@ -123,117 +128,47 @@ class StopDetectionService:
     ) -> float | None:
         """
         Get road distance in meters using OSRM.
-
-        Returns:
-            float: road distance in meters
-            None: OSRM failed or returned invalid data
         """
-
         try:
-            result = self.osrm_service.get_route(
-                (start_lon, start_lat),
-                (end_lon, end_lat),
-            )
+            coords = [(start_lon, start_lat), (end_lon, end_lat)]
+
+            if hasattr(self.osrm_service, "get_route"):
+                result = self.osrm_service.get_route(coords[0], coords[1])
+                if isawaitable(result):
+                    result = await result
+            else:
+                result = await asyncio.to_thread(
+                    self.osrm_service.find_route,
+                    coords,
+                )
+                if isawaitable(result):
+                    result = await result
 
             if not result:
                 return None
 
             distance = result.get("distance")
-
             if distance is None:
                 return None
 
             return float(distance)
 
         except Exception as exc:
-            logger.warning(
-                "OSRM distance calculation failed: %s",
-                exc,
-            )
-
+            logger.warning("OSRM distance calculation failed: %s", exc)
             return None
 
-    # async def detect_active_stops(self):
-    #     """
-    #     Main stop detection entry point.
-
-    #     For each LTO:
-
-    #     1. Get latest tracking point.
-    #     2. Check whether an OPEN stop exists.
-    #     3. If OPEN:
-    #         process the existing stop.
-    #     4. If no OPEN:
-    #         scan the current Myanmar day for new STR sequences.
-    #     """
-
-    #     latest_points = await self.history_repo.get_latest_histories()
-
-    #     logger.info(
-    #         "Stop detection started. LTO count=%s",
-    #         len(latest_points),
-    #     )
-
-    #     for latest_point in latest_points:
-
-    #         try:
-    #             lto_id = latest_point.lto_id
-
-    #             # =====================================================
-    #             # CHECK OPEN STOP
-    #             # =====================================================
-
-    #             open_stop = await self.stop_repo.get_open_stop(
-    #                 lto_id
-    #             )
-
-    #             # =====================================================
-    #             # EXISTING STOP
-    #             # =====================================================
-
-    #             if open_stop:
-
-    #                 await self._process_open_stop(
-    #                     open_stop=open_stop,
-    #                     latest_point=latest_point,
-    #                 )
-
-    #                 continue
-
-    #             # =====================================================
-    #             # NO OPEN STOP
-    #             #
-    #             # Search current Myanmar day for a new STR sequence.
-    #             # =====================================================
-
-    #             await self._detect_stops_for_day(
-    #                 latest_point=latest_point,
-    #             )
-
-    #         except Exception as exc:
-
-    #             logger.exception(
-    #                 "Stop detection failed for LTO=%s: %s",
-    #                 getattr(latest_point, "lto_id", None),
-    #                 exc,
-    #             )
-
-    #     await self.db.commit()
-
-    #     logger.info(
-    #         "Stop detection completed"
-    #     )
-
+    # =================================================================
+    # MAIN STOP DETECTION ENTRY POINT
+    # =================================================================
     async def detect_active_stops(self):
         """
-        Main stop detection entry point.
-
+        Main stop detection entry point:
         1. Get latest tracking points.
         2. Process existing open stops.
         3. Detect new stops when no open stop exists.
         4. Enrich closed stops using photo/submission events.
+        5. Detect and score suspicious clients around closed stops.
         """
-
         latest_points = await self.history_repo.get_today_histories()
 
         logger.info(
@@ -242,10 +177,10 @@ class StopDetectionService:
         )
 
         for latest_point in latest_points:
-            lto_id = latest_point.lto_id
+            personTracked = self._get_person_id(latest_point)
 
             try:
-                open_stop = await self.stop_repo.get_open_stop(lto_id)
+                open_stop = await self.stop_repo.get_open_stop(personTracked)
 
                 if open_stop:
                     await self._process_open_stop(
@@ -257,60 +192,50 @@ class StopDetectionService:
                         latest_point=latest_point,
                     )
 
-                # Process CLS stops after stop detection has run.
-                await self._enrich_closed_stops(lto_id)
+                # Enrich CLOSED stops with photo/submission info
+                await self._enrich_closed_stops(
+                    personTracked=personTracked,
+                    reference_time=latest_point.dtTracked,
+                )
+
+                # Detect & upsert suspicious clients for today's CLOSED stops
+                await self._detect_suspicious_clients_for_stops(
+                    personTracked=personTracked,
+                    reference_time=latest_point.dtTracked,
+                )
 
             except Exception as exc:
                 logger.exception(
                     "Stop detection failed for LTO=%s: %s",
-                    lto_id,
+                    personTracked,
                     exc,
                 )
 
         await self.db.commit()
-
         logger.info("Stop detection completed")
-        
+
     async def _process_open_stop(
         self,
-        open_stop,
+        open_stop: LitDelayOfflineTracking,
         latest_point,
     ):
         """
         Continue or close an existing OPEN stop.
-
-        STR is the primary indication that the LTO is still stationary.
-
-        If the latest point is not STR, we do NOT immediately close the
-        stop. We validate the actual movement using Haversine and OSRM.
         """
-
-        lto_id = latest_point.lto_id
+        personTracked = self._get_person_id(latest_point)
 
         duration_sec = int(
-            (
-                latest_point.recorded_at
-                - open_stop.start_time
-            ).total_seconds()
+            (latest_point.dtTracked - open_stop.startTime).total_seconds()
         )
 
         if duration_sec < 0:
-
             logger.warning(
-                "Invalid stop duration. "
-                "LTO=%s start=%s point=%s",
-                lto_id,
-                open_stop.start_time,
-                latest_point.recorded_at,
+                "Invalid stop duration. LTO=%s start=%s point=%s",
+                personTracked,
+                open_stop.startTime,
+                latest_point.dtTracked,
             )
-
             return
-
-        # =============================================================
-        # PRIMARY CHECK
-        #
-        # Is the latest tracking point stationary?
-        # =============================================================
 
         is_stationary = (
             latest_point.movement_status
@@ -320,181 +245,103 @@ class StopDetectionService:
         # =============================================================
         # STR -> CONTINUE STOP
         # =============================================================
-
         if is_stationary:
-
             await self.stop_repo.update_stop(
                 open_stop,
-                latest_point.recorded_at,
+                latest_point.dtTracked,
                 duration_sec,
-                end_tracking_id=latest_point.tracking_id,
+                end_tracking_id=latest_point.trackingId,
             )
 
             logger.info(
-                "STOP UPDATE [STR] "
-                "LTO=%s "
-                "start_tracking_id=%s "
-                "end_tracking_id=%s "
-                "duration=%ss",
-                lto_id,
-                getattr(open_stop, "start_tracking_id", None),
-                latest_point.tracking_id,
+                "STOP UPDATE [STR] LTO=%s startTrackingId=%s endTrackingId=%s duration=%ss",
+                personTracked,
+                open_stop.startTrackingId,
+                latest_point.trackingId,
                 duration_sec,
             )
-
             return
 
         # =============================================================
-        # NOT STR
-        #
-        # Do not immediately close.
-        #
-        # GPS movement status can occasionally be wrong because of:
-        # - GPS noise
-        # - poor accuracy
-        # - delayed points
-        # - sudden calculated speed
+        # SMALL GPS DRIFT -> STILL STATIONARY
         # =============================================================
-
-        straight_distance = (
-            self.distance_service.haversine_meters(
-                open_stop.stop_latitude,
-                open_stop.stop_longitude,
-                latest_point.tracking_latitude,
-                latest_point.tracking_longitude,
-            )
+        straight_distance = self.distance_service.haversine_meters(
+            open_stop.latitude,
+            open_stop.longitude,
+            latest_point.trackingLatitude,
+            latest_point.trackingLongitude,
         )
 
-        # =============================================================
-        # SMALL GPS DRIFT
-        #
-        # Still treat as stationary.
-        # =============================================================
-
-        if (
-            straight_distance
-            <= settings.STOP_MAX_DRIFT_METERS
-        ):
-
+        if straight_distance <= settings.STOP_MAX_DRIFT_METERS:
             await self.stop_repo.update_stop(
                 open_stop,
-                latest_point.recorded_at,
+                latest_point.dtTracked,
                 duration_sec,
-                end_tracking_id=latest_point.tracking_id,
+                end_tracking_id=latest_point.trackingId,
             )
 
             logger.info(
-                "STOP UPDATE [GPS DRIFT] "
-                "LTO=%s "
-                "duration=%ss "
-                "distance=%.2fm "
-                "movement_status=%s",
-                lto_id,
+                "STOP UPDATE [GPS DRIFT] LTO=%s duration=%ss distance=%.2fm movement_status=%s",
+                personTracked,
                 duration_sec,
                 straight_distance,
                 latest_point.movement_status,
             )
-
             return
 
         # =============================================================
-        # GPS MOVED OUTSIDE STOP RADIUS
-        #
-        # Validate with OSRM.
+        # VALIDATE WITH OSRM OUTSIDE STOP RADIUS
         # =============================================================
-
         road_distance = await self._get_road_distance(
-            open_stop.stop_latitude,
-            open_stop.stop_longitude,
-            latest_point.tracking_latitude,
-            latest_point.tracking_longitude,
+            open_stop.latitude,
+            open_stop.longitude,
+            latest_point.trackingLatitude,
+            latest_point.trackingLongitude,
         )
 
-        # =============================================================
-        # OSRM FAILURE
-        #
-        # Never close the stop just because routing failed.
-        # =============================================================
-
         if road_distance is None:
-
             logger.warning(
-                "OSRM unavailable. "
-                "Keeping stop OPEN. "
-                "LTO=%s",
-                lto_id,
+                "OSRM unavailable. Keeping stop OPEN. LTO=%s",
+                personTracked,
             )
-
             return
 
-        # =============================================================
-        # CALCULATE AVERAGE MOVEMENT SPEED
-        # =============================================================
-
         speed_kmh = 0.0
-
         if duration_sec > 0:
-
-            speed_kmh = (
-                road_distance / 1000.0
-            ) / (
-                duration_sec / 3600.0
-            )
-
-        # =============================================================
-        # STILL A STOP
-        # =============================================================
+            speed_kmh = (road_distance / 1000.0) / (duration_sec / 3600.0)
 
         if (
-            road_distance
-            <= settings.STOP_MAX_DRIFT_METERS
-            and speed_kmh
-            <= settings.STOP_MAX_SPEED_KMH
+            road_distance <= settings.STOP_MAX_DRIFT_METERS
+            and speed_kmh <= settings.STOP_MAX_SPEED_KMH
         ):
-
             await self.stop_repo.update_stop(
                 open_stop,
-                latest_point.recorded_at,
+                latest_point.dtTracked,
                 duration_sec,
-                end_tracking_id=latest_point.tracking_id,
+                end_tracking_id=latest_point.trackingId,
             )
 
             logger.info(
-                "STOP UPDATE [OSRM] "
-                "LTO=%s "
-                "duration=%ss "
-                "road_distance=%.2fm "
-                "speed=%.2fkm/h",
-                lto_id,
+                "STOP UPDATE [OSRM] LTO=%s duration=%ss road_distance=%.2fm speed=%.2fkm/h",
+                personTracked,
                 duration_sec,
                 road_distance,
                 speed_kmh,
             )
-
             return
 
         # =============================================================
-        # ACTUAL MOVEMENT CONFIRMED
+        # ACTUAL MOVEMENT CONFIRMED -> CLOSE STOP
         # =============================================================
-
         await self.stop_repo.close_stop(
             open_stop,
-            latest_point.recorded_at,
-            end_tracking_id=getattr(
-                open_stop,
-                "end_tracking_id",
-                None,
-            ),
+            latest_point.dtTracked,
+            end_tracking_id=open_stop.endTrackingId,
         )
 
         logger.info(
-            "STOP CLOSED "
-            "LTO=%s "
-            "duration=%ss "
-            "road_distance=%.2fm "
-            "speed=%.2fkm/h "
-            "movement_status=%s",
-            lto_id,
+            "STOP CLOSED LTO=%s duration=%ss road_distance=%.2fm speed=%.2fkm/h movement_status=%s",
+            personTracked,
             duration_sec,
             road_distance,
             speed_kmh,
@@ -506,342 +353,147 @@ class StopDetectionService:
         latest_point,
     ):
         """
-        Detect stops for the CURRENT Myanmar calendar day only.
-
-        STR is derived from:
-
-            previous_point -> current_point
-
-        Therefore:
-
-            previous point = stop anchor
-            first STR      = first stationary indication
-            last STR       = stop end
-
-        Example:
-
-            08:00 NORMAL
-            08:05 STR
-            08:10 STR
-            08:15 STR
-            08:20 STR
-            08:25 NORMAL
-
-        Stop:
-
-            start_tracking_id = 08:00
-            end_tracking_id   = 08:20
-            start_time        = 08:00
-            end_time          = 08:20
-
-        Only the current Myanmar calendar day's tracking history
-        is loaded, plus ONE point immediately before the day when
-        required as the anchor.
+        Detect stops for the CURRENT Myanmar calendar day (naive Myanmar timestamps).
         """
+        personTracked = self._get_person_id(latest_point)
 
-        lto_id = latest_point.lto_id
-
-        # =============================================================
-        # CURRENT MYANMAR DAY
-        # =============================================================
-
-        day_start_utc, day_end_utc = (
-            self._get_myanmar_day_range_for_date(
-                latest_point.recorded_at
-            )
+        day_start, day_end = get_myanmar_day_range(
+            latest_point.dtTracked
         )
 
-        # =============================================================
-        # LOAD CURRENT DAY ONLY
-        # =============================================================
-
         points = await self.history_repo.get_tracking_history(
-            lto_id=lto_id,
-            start_time=day_start_utc,
-            end_time=day_end_utc,
+            personTracked=personTracked,
+            start_time=day_start,
+            end_time=day_end,
         )
 
         if not points:
             return
 
-        # =============================================================
-        # CHRONOLOGICAL ORDER
-        # =============================================================
-
-        points = sorted(
-            points,
-            key=lambda p: p.recorded_at,
-        )
+        points = sorted(points, key=lambda p: p.dtTracked)
 
         logger.debug(
-            "Current-day stop scan "
-            "LTO=%s "
-            "points=%s "
-            "day_start=%s "
-            "day_end=%s",
-            lto_id,
+            "Current-day stop scan LTO=%s points=%s day_start=%s day_end=%s",
+            personTracked,
             len(points),
-            day_start_utc,
-            day_end_utc,
+            day_start,
+            day_end,
         )
 
-        # =============================================================
-        # PREVIOUS POINT
-        #
-        # We only need this when the first point of the current day
-        # belongs to an STR sequence.
-        #
-        # Do NOT load the previous day.
-        # =============================================================
-
         previous_day_point = None
-
         first_point_is_str = (
             points[0].movement_status
             == TrackingMovementStatus.STATIONARY.value
         )
 
         if first_point_is_str:
-
             previous_day_point = (
                 await self.history_repo.get_previous_tracking_history(
-                    lto_id=lto_id,
-                    before_time=day_start_utc,
+                    personTracked=personTracked,
+                    before_time=day_start,
                 )
             )
 
-        # =============================================================
-        # STATE
-        # =============================================================
-
         stationary_sequence = []
-
-        # Point immediately before first STR
         sequence_anchor = None
 
-        # =============================================================
-        # SCAN CURRENT DAY
-        # =============================================================
-
         for index, point in enumerate(points):
-
             is_stationary = (
                 point.movement_status
                 == TrackingMovementStatus.STATIONARY.value
             )
 
-            # =========================================================
-            # STR
-            # =========================================================
-
             if is_stationary:
-
-                # -----------------------------------------------------
-                # FIRST STR OF THIS SEQUENCE
-                # -----------------------------------------------------
-
                 if not stationary_sequence:
-
                     if index > 0:
-                        # Normal case:
-                        # previous point exists inside current day.
                         sequence_anchor = points[index - 1]
-
                     elif previous_day_point is not None:
-                        # STR sequence starts at midnight.
                         sequence_anchor = previous_day_point
-
                     else:
-                        # We cannot determine the actual anchor.
                         sequence_anchor = None
 
                 stationary_sequence.append(point)
-
                 continue
 
-            # =========================================================
-            # NON-STR
-            #
-            # STR sequence has ended.
-            # =========================================================
-
             if stationary_sequence:
-
                 if sequence_anchor is not None:
-
                     await self._evaluate_stationary_sequence(
-                        lto_id=lto_id,
+                        personTracked=personTracked,
                         anchor=sequence_anchor,
                         points=stationary_sequence,
                     )
-
                 else:
-
                     logger.debug(
-                        "STR sequence skipped because anchor "
-                        "is unavailable "
-                        "LTO=%s "
-                        "first_str_tracking_id=%s",
-                        lto_id,
-                        stationary_sequence[0].tracking_id,
+                        "STR sequence skipped because anchor is unavailable LTO=%s first_str_tracking_id=%s",
+                        personTracked,
+                        stationary_sequence[0].trackingId,
                     )
 
                 stationary_sequence = []
                 sequence_anchor = None
 
-        # =============================================================
-        # FINAL STR SEQUENCE
-        #
-        # LTO may still be stationary when scheduler runs.
-        # =============================================================
-
         if stationary_sequence:
-
             if sequence_anchor is not None:
-
                 await self._evaluate_stationary_sequence(
-                    lto_id=lto_id,
+                    personTracked=personTracked,
                     anchor=sequence_anchor,
                     points=stationary_sequence,
                 )
-
             else:
-
                 logger.debug(
-                    "Final STR sequence skipped because anchor "
-                    "is unavailable "
-                    "LTO=%s "
-                    "first_str_tracking_id=%s",
-                    lto_id,
-                    stationary_sequence[0].tracking_id,
+                    "Final STR sequence skipped because anchor is unavailable LTO=%s first_str_tracking_id=%s",
+                    personTracked,
+                    stationary_sequence[0].trackingId,
                 )
 
     async def _evaluate_stationary_sequence(
         self,
-        lto_id: int,
+        personTracked: int,
         anchor,
         points: list,
     ):
         """
-        Evaluate one STR sequence.
-
-        Anchor = point immediately before first STR.
+        Evaluate one STR sequence and create/update a stop in tbl_LitDelayOfflineTracking.
         """
-
-        if anchor is None:
-            logger.warning(
-                "STOP REJECTED: no anchor. LTO=%s",
-                lto_id,
-            )
-            return
-
-        if not points:
-            logger.warning(
-                "STOP REJECTED: no STR points. LTO=%s",
-                lto_id,
-            )
+        if anchor is None or not points:
             return
 
         first_str = points[0]
         last_str = points[-1]
 
-        start_tracking_id = anchor.tracking_id
-        end_tracking_id = last_str.tracking_id
+        start_tracking_id = anchor.trackingId
+        end_tracking_id = last_str.trackingId
 
-        start_time = anchor.recorded_at
-        end_time = last_str.recorded_at
+        start_time = anchor.dtTracked
+        end_time = last_str.dtTracked
 
-        # =============================================================
-        # DURATION
-        # =============================================================
-
-        elapsed_sec = int(
-            (
-                end_time - start_time
-            ).total_seconds()
-        )
-
-        threshold_sec = (
-            settings.STOP_MIN_THRESHOLD_MINUTES * 60
-        )
-
-        logger.warning(
-            "STOP CANDIDATE "
-            "LTO=%s "
-            "anchor=%s "
-            "first_str=%s "
-            "last_str=%s "
-            "start=%s "
-            "end=%s "
-            "duration=%.2f min "
-            "threshold=%s min",
-            lto_id,
-            start_tracking_id,
-            first_str.tracking_id,
-            end_tracking_id,
-            start_time,
-            end_time,
-            elapsed_sec / 60,
-            settings.STOP_MIN_THRESHOLD_MINUTES,
-        )
-
-        # =============================================================
-        # THRESHOLD
-        # =============================================================
+        elapsed_sec = int((end_time - start_time).total_seconds())
+        threshold_sec = settings.STOP_MIN_THRESHOLD_MINUTES * 60
 
         if elapsed_sec < threshold_sec:
-
-            logger.warning(
-                "STOP REJECTED: duration below threshold "
-                "LTO=%s "
-                "duration=%.2f min "
-                "threshold=%s min",
-                lto_id,
+            logger.debug(
+                "STOP REJECTED: duration below threshold LTO=%s duration=%.2f min threshold=%s min",
+                personTracked,
                 elapsed_sec / 60,
                 settings.STOP_MIN_THRESHOLD_MINUTES,
             )
-
             return
 
-        # =============================================================
-        # EXISTING STOP
-        # =============================================================
-
-        existing_stop = (
-            await self.stop_repo.get_stop_by_start_tracking_id(
-                lto_id=lto_id,
-                start_tracking_id=start_tracking_id,
-            )
+        existing_stop = await self.stop_repo.get_stop_by_start_tracking_id(
+            personTracked=personTracked,
+            start_tracking_id=start_tracking_id,
         )
 
         if existing_stop:
-
-            logger.warning(
-                "STOP ALREADY EXISTS "
-                "LTO=%s "
-                "start_tracking_id=%s "
-                "status=%s",
-                lto_id,
-                start_tracking_id,
-                getattr(existing_stop, "status", None),
-            )
-
-            if (
-                getattr(existing_stop, "status", None)
-                == StopStatus.OPEN
-            ):
+            current_status = getattr(existing_stop, "status", None)
+            if current_status in (StopStatus.OPEN, "OPEN"):
                 await self.stop_repo.update_stop(
                     existing_stop,
                     end_time,
                     elapsed_sec,
                     end_tracking_id=end_tracking_id,
                 )
-
             return
-
-        # =============================================================
-        # VALIDATE GPS
-        # =============================================================
 
         is_stationary = await self._validate_stationary_sequence(
             anchor=anchor,
@@ -849,498 +501,322 @@ class StopDetectionService:
         )
 
         if not is_stationary:
-
             logger.warning(
-                "STOP REJECTED: GPS movement detected "
-                "LTO=%s "
-                "anchor=%s "
-                "end=%s",
-                lto_id,
+                "STOP REJECTED: GPS movement detected LTO=%s anchor=%s end=%s",
+                personTracked,
                 start_tracking_id,
                 end_tracking_id,
             )
-
             return
 
-        # =============================================================
-        # AVERAGE LOCATION
-        # =============================================================
-
-        avg_lat = sum(
-            p.tracking_latitude
-            for p in points
-        ) / len(points)
-
-        avg_lon = sum(
-            p.tracking_longitude
-            for p in points
-        ) / len(points)
-
-        # =============================================================
-        # CREATE STOP
-        # =============================================================
+        avg_lat = sum(p.trackingLatitude for p in points) / len(points)
+        avg_lon = sum(p.trackingLongitude for p in points) / len(points)
 
         await self.stop_repo.create_stop(
-            lto_id=lto_id,
+            personTracked=personTracked,
             lat=avg_lat,
             lon=avg_lon,
-            start_time=start_time,
-            end_time=end_time,
+            startTime=start_time,
+            endTime=end_time,
             duration_sec=elapsed_sec,
-            start_tracking_id=start_tracking_id,
-            end_tracking_id=end_tracking_id,
+            startTrackingId=start_tracking_id,
+            endTrackingId=end_tracking_id,
         )
 
-        logger.warning(
-            "STOP CREATED "
-            "LTO=%s "
-            "start_tracking_id=%s "
-            "first_str_tracking_id=%s "
-            "end_tracking_id=%s "
-            "duration=%.2f min "
-            "lat=%.7f "
-            "lon=%.7f",
-            lto_id,
+        logger.info(
+            "STOP CREATED LTO=%s startTrackingId=%s first_str=%s endTrackingId=%s duration=%.2f min lat=%.7f lon=%.7f",
+            personTracked,
             start_tracking_id,
-            first_str.tracking_id,
+            first_str.trackingId,
             end_tracking_id,
             elapsed_sec / 60,
             avg_lat,
             avg_lon,
         )
 
-    async def _validate_stationary_sequence(
-        self,
-        anchor,
-        points: list,
-    ) -> bool:
-
-        for point in points:
-
-            distance = self.distance_service.haversine_meters(
-                anchor.tracking_latitude,
-                anchor.tracking_longitude,
-                point.tracking_latitude,
-                point.tracking_longitude,
-            )
-
-            # if distance <= settings.STOP_MAX_DRIFT_METERS:
-            #     continue
-
-            # # Only call OSRM if GPS drift exceeds 50 m
-            # road_distance = await self._get_road_distance(
-            #     anchor.tracking_latitude,
-            #     anchor.tracking_longitude,
-            #     point.tracking_latitude,
-            #     point.tracking_longitude,
-            # )
-
-            # if road_distance is None:
-            #     continue
-
-            duration_sec = int(
-                (
-                    point.recorded_at
-                    - anchor.recorded_at
-                ).total_seconds()
-            )
-
-            speed_kmh = 0.0
-
-            if duration_sec > 0:
-                speed_kmh = (
-                    distance / 1000.0
-                ) / (
-                    duration_sec / 3600.0
-                )
-
-            if (
-                distance > settings.STOP_MAX_DRIFT_METERS
-                or speed_kmh > settings.STOP_MAX_SPEED_KMH
-            ):
-                return False
-
-        return True
-    
-    def _get_myanmar_day_range_for_date(
-        self,
-        date: date,
-    ):
-        MYANMAR_TZ = ZoneInfo("Asia/Yangon")
-        UTC_TZ = timezone.utc
-        
-        """
-        Return UTC boundaries for the Myanmar calendar day
-        corresponding to the supplied UTC date.
-
-        Example:
-
-            input:
-                2026-09-16
-
-            Myanmar day:
-                2026-09-16 00:00
-                2026-09-17 00:00
-
-            UTC range:
-                2026-09-15 17:30 UTC
-                2026-09-16 17:30 UTC
-        """
-
-        # ---------------------------------------------------------
-        # Myanmar midnight
-        # ---------------------------------------------------------
-
-        myanmar_start = datetime.combine(
-            date,
-            time.min,
-        ).replace(
-            tzinfo=MYANMAR_TZ
-        )
-
-        # ---------------------------------------------------------
-        # Next Myanmar midnight
-        # ---------------------------------------------------------
-
-        myanmar_end = (
-            myanmar_start
-            + timedelta(days=1)
-        )
-
-        # ---------------------------------------------------------
-        # Convert Myanmar time → UTC
-        # ---------------------------------------------------------
-
-        utc_start = myanmar_start.astimezone(
-            UTC_TZ
-        )
-
-        utc_end = myanmar_end.astimezone(
-            UTC_TZ
-        )
-
-        return utc_start, utc_end
-
     async def analyze_day_stops(
         self,
-        lto_id: int,
-        date,
+        personTracked: int,
+        target_date: date | datetime,
     ) -> list[dict]:
         """
-        Analyze one Myanmar calendar day for one LTO.
-
-        This uses the same STR-based stop detection logic as
-        detect_active_stops().
-
-        The point immediately before the first STR is used
-        as the anchor.
-
-        The previous day's data is NOT loaded. Only one point
-        immediately before the requested Myanmar day is fetched
-        when required.
+        Analyze one Myanmar calendar day for one LTO without writing to DB.
         """
-
-        # =============================================================
-        # MYANMAR DAY RANGE
-        # =============================================================
-
-        day_start_utc, day_end_utc = (
-            self._get_myanmar_day_range_for_date(date)
-        )
-
-        # =============================================================
-        # LOAD CURRENT DAY ONLY
-        # =============================================================
+        day_start, day_end = get_myanmar_day_range(target_date)
 
         points = await self.history_repo.get_tracking_history(
-            lto_id=lto_id,
-            start_time=day_start_utc,
-            end_time=day_end_utc,
+            personTracked=personTracked,
+            start_time=day_start,
+            end_time=day_end,
         )
 
         if not points:
             return []
 
-        points = sorted(
-            points,
-            key=lambda p: p.recorded_at,
-        )
-
-        # =============================================================
-        # PREVIOUS POINT
-        # =============================================================
+        points = sorted(points, key=lambda p: p.dtTracked)
 
         previous_day_point = None
-
-        if (
-            points[0].movement_status
-            == TrackingMovementStatus.STATIONARY.value
-        ):
-
+        if points[0].movement_status == TrackingMovementStatus.STATIONARY.value:
             previous_day_point = (
                 await self.history_repo.get_previous_tracking_history(
-                    lto_id=lto_id,
-                    before_time=day_start_utc,
+                    personTracked=personTracked,
+                    before_time=day_start,
                 )
             )
 
-        # =============================================================
-        # STATE
-        # =============================================================
-
         stationary_sequence = []
         sequence_anchor = None
-
         stops = []
 
-        # =============================================================
-        # PROCESS POINTS
-        # =============================================================
-
         for index, point in enumerate(points):
-
             is_stationary = (
                 point.movement_status
                 == TrackingMovementStatus.STATIONARY.value
             )
 
-            # =========================================================
-            # STR
-            # =========================================================
-
             if is_stationary:
-
                 if not stationary_sequence:
-
                     if index > 0:
-
                         sequence_anchor = points[index - 1]
-
                     elif previous_day_point is not None:
-
                         sequence_anchor = previous_day_point
-
                     else:
-
                         sequence_anchor = None
 
                 stationary_sequence.append(point)
-
                 continue
 
-            # =========================================================
-            # NON-STR
-            # =========================================================
-
             if stationary_sequence:
-
                 if sequence_anchor is not None:
-
                     stop = await self._build_stop_result(
-                        lto_id=lto_id,
+                        personTracked=personTracked,
                         anchor=sequence_anchor,
                         points=stationary_sequence,
                     )
-
                     if stop is not None:
                         stops.append(stop)
 
                 stationary_sequence = []
                 sequence_anchor = None
 
-        # =============================================================
-        # FINAL STR SEQUENCE
-        # =============================================================
-
-        if stationary_sequence:
-
-            if sequence_anchor is not None:
-
-                stop = await self._build_stop_result(
-                    lto_id=lto_id,
-                    anchor=sequence_anchor,
-                    points=stationary_sequence,
-                )
-
-                if stop is not None:
-                    stops.append(stop)
+        if stationary_sequence and sequence_anchor is not None:
+            stop = await self._build_stop_result(
+                personTracked=personTracked,
+                anchor=sequence_anchor,
+                points=stationary_sequence,
+            )
+            if stop is not None:
+                stops.append(stop)
 
         logger.info(
-            "Day stop analysis finished "
-            "LTO=%s "
-            "date=%s "
-            "stops=%s",
-            lto_id,
-            date,
+            "Day stop analysis finished LTO=%s date=%s stops=%s",
+            personTracked,
+            target_date,
             len(stops),
         )
-
         return stops
 
-    async def _enrich_closed_stops(self, lto_id: int) -> None:
+    async def _enrich_closed_stops(
+        self,
+        personTracked: int,
+        reference_time: datetime | None = None,
+    ) -> None:
         """
-        Classify closed stops using photo and submission events.
-
-        Rules:
-        - Only process stops with status CLS.
-        - Photo and submission timestamps must fall within
-        the stop's start_time and end_time.
-        - The respective GPS point must be within 50 meters.
-        - Update stop_type and visited_client.
+        Classify CLOSED stops in tbl_LitDelayOfflineTracking using FieldVisit
+        photo and submission events.
         """
-
-        # Find closed stops for this LTO.
-        # Reprocessing is safe because the result is recalculated.
-        result = await self.db.execute(
-            select(Stop).where(
-                Stop.lto_id == lto_id,
-                Stop.status == "CLS",
-                Stop.end_time.is_not(None),
-            )   
+        stmt = select(LitDelayOfflineTracking).where(
+            LitDelayOfflineTracking.personTracked == personTracked,
+            LitDelayOfflineTracking.eventType == "STOP",
+            LitDelayOfflineTracking.status == "CLOSED",
+            LitDelayOfflineTracking.endTime.is_not(None),
         )
 
+        if reference_time is not None:
+            day_start, day_end = get_myanmar_day_range(reference_time)
+            stmt = stmt.where(
+                LitDelayOfflineTracking.startTime >= day_start,
+                LitDelayOfflineTracking.startTime < day_end,
+            )
+
+        result = await self.db.execute(stmt)
         closed_stops = result.scalars().all()
+
+        if not closed_stops:
+            return
+
+        # Fetch all FieldVisit rows for this agent covering the closed stops' window
+        min_start = min(s.startTime for s in closed_stops) - timedelta(hours=1)
+        max_end = max(s.endTime for s in closed_stops) + timedelta(hours=1)
+
+        fv_result = await self.db.execute(
+            select(FieldVisit).where(
+                FieldVisit.submitBy == personTracked,
+                FieldVisit.createdAt >= min_start,
+                FieldVisit.createdAt <= max_end,
+            )
+        )
+        collections = fv_result.scalars().all()
 
         for stop in closed_stops:
             try:
-                # Find collection records for the same LTO whose
-                # photo or submission timestamps overlap this stop.
-                result = await self.db.execute(
-                    select(FieldVisit).where(
-                        FieldVisit.lto_id == stop.lto_id,
-                        (
-                            (
-                                FieldVisit.photo_timestamp
-                                >= stop.start_time
-                            )
-                            & (
-                                FieldVisit.photo_timestamp
-                                <= stop.end_time
-                            )
-                        )
-                        |
-                        (
-                            (
-                                FieldVisit.submit_timestamp
-                                >= stop.start_time
-                            )
-                            & (
-                                FieldVisit.submit_timestamp
-                                <= stop.end_time
-                            )
-                        ),
-                    )
-                )
-
-                collections = result.scalars().all()
-
                 photo_found = False
                 submit_found = False
-
-                # One stop can potentially contain multiple events.
-                # Track the nearest valid event's contract.
                 best_distance = float("inf")
-                matched_contract_id = None
+                matched_case_id = None
 
                 for collection in collections:
+                    photo_ts = to_myanmar_naive(collection.photoTimestamp)
+                    submit_ts = to_myanmar_naive(collection.submitTimestamp)
 
                     # ---------------------------------------------
                     # PHOTO EVENT
                     # ---------------------------------------------
-
                     if (
-                        collection.photo_timestamp is not None
-                        and collection.photo_latitude is not None
-                        and collection.photo_longitude is not None
-                        and stop.start_time
-                        <= collection.photo_timestamp
-                        <= stop.end_time
+                        photo_ts is not None
+                        and collection.photoLatitude is not None
+                        and collection.photoLongitude is not None
+                        and stop.latitude is not None
+                        and stop.longitude is not None
+                        and stop.startTime <= photo_ts <= stop.endTime
                     ):
-                        photo_distance = self.distance_service.haversine_meter(
-                            stop.stop_latitude,
-                            stop.stop_longitude,
-                            collection.photo_latitude,
-                            collection.photo_longitude,
+                        photo_distance = self.distance_service.haversine_meters(
+                            stop.latitude,
+                            stop.longitude,
+                            collection.photoLatitude,
+                            collection.photoLongitude,
                         )
 
                         if photo_distance <= settings.STOP_MAX_DRIFT_METERS:
                             photo_found = True
-
                             if photo_distance < best_distance:
                                 best_distance = photo_distance
-                                matched_contract_id = (
-                                    collection.contract_id
-                                )
+                                matched_case_id = collection.caseId
 
                     # ---------------------------------------------
                     # SUBMISSION EVENT
                     # ---------------------------------------------
-
                     if (
-                        collection.submit_timestamp is not None
-                        and collection.submit_latitude is not None
-                        and collection.submit_longitude is not None
-                        and stop.start_time
-                        <= collection.submit_timestamp
-                        <= stop.end_time
+                        submit_ts is not None
+                        and collection.submitLatitude is not None
+                        and collection.submitLongitude is not None
+                        and stop.latitude is not None
+                        and stop.longitude is not None
+                        and stop.startTime <= submit_ts <= stop.endTime
                     ):
-                        submit_distance = self.distance_service.haversine_meter(
-                            stop.stop_latitude,
-                            stop.stop_longitude,
-                            collection.submit_latitude,
-                            collection.submit_longitude,
+                        submit_distance = self.distance_service.haversine_meters(
+                            stop.latitude,
+                            stop.longitude,
+                            collection.submitLatitude,
+                            collection.submitLongitude,
                         )
 
                         if submit_distance <= settings.STOP_MAX_DRIFT_METERS:
                             submit_found = True
-
                             if submit_distance < best_distance:
                                 best_distance = submit_distance
-                                matched_contract_id = (
-                                    collection.contract_id
-                                )
+                                matched_case_id = collection.caseId
 
                 # ---------------------------------------------
-                # DETERMINE STOP TYPE
+                # DETERMINE STOP TYPE & VISITED CLIENT
                 # ---------------------------------------------
-
                 if photo_found and submit_found:
-                    stop.stop_type = "Both"
-
+                    stop.stopType = "Both"
                 elif photo_found:
-                    stop.stop_type = "PHOTO_Capturing"
-
+                    stop.stopType = "PHOTO_Capturing"
                 elif submit_found:
-                    stop.stop_type = "Submitting"
-
+                    stop.stopType = "Submitting"
                 else:
-                    stop.stop_type = "None"
+                    stop.stopType = "None"
 
-                # ---------------------------------------------
-                # UPDATE VISITED CLIENT
-                # ---------------------------------------------
-
-                stop.visited_client = (
-                    str(matched_contract_id)
-                    if matched_contract_id is not None
+                stop.visitedClient = (
+                    str(matched_case_id)
+                    if matched_case_id is not None
                     else None
                 )
-
-                stop.updated_at = datetime.now(timezone.utc)
+                stop.updatedAt = datetime.now(TIMEZONE).replace(tzinfo=None)
 
                 logger.info(
-                    "Closed stop enriched: stop_id=%s, "
-                    "lto_id=%s, stop_type=%s, visited_client=%s",
-                    stop.stop_id,
-                    stop.lto_id,
-                    stop.stop_type,
-                    stop.visited_client,
+                    "Closed stop enriched: id=%s, personTracked=%s, stopType=%s, visitedClient=%s",
+                    stop.id,
+                    stop.personTracked,
+                    stop.stopType,
+                    stop.visitedClient,
                 )
 
             except Exception:
                 logger.exception(
-                    "Failed to enrich stop_id=%s for LTO=%s",
-                    stop.stop_id,
-                    lto_id,
+                    "Failed to enrich stop id=%s for LTO=%s",
+                    stop.id,
+                    personTracked,
                 )
                 raise
+
+    # =================================================================
+    # SUSPICIOUS CLIENT DETECTION FOR CLOSED STOPS
+    # =================================================================
+    async def _detect_suspicious_clients_for_stops(
+        self,
+        personTracked: int,
+        reference_time: datetime,
+    ) -> None:
+        """
+        Run suspicious client detection for all CLOSED stops of the given LTO
+        within the current Myanmar calendar day.
+        """
+        day_start, day_end = get_myanmar_day_range(reference_time)
+
+        stmt = (
+            select(LitDelayOfflineTracking)
+            .where(
+                LitDelayOfflineTracking.personTracked == personTracked,
+                LitDelayOfflineTracking.eventType == "STOP",
+                LitDelayOfflineTracking.status == "CLOSED",
+                LitDelayOfflineTracking.endTime.is_not(None),
+                LitDelayOfflineTracking.startTime >= day_start,
+                LitDelayOfflineTracking.startTime < day_end,
+                LitDelayOfflineTracking.latitude.is_not(None),
+                LitDelayOfflineTracking.longitude.is_not(None),
+                LitDelayOfflineTracking.duration_sec > 0,
+            )
+            .order_by(LitDelayOfflineTracking.startTime.asc())
+        )
+
+        result = await self.db.execute(stmt)
+        closed_stops = result.scalars().all()
+
+        for stop in closed_stops:
+            try:
+                visit_date = stop.startTime.date()
+
+                payload = SuspiciousClientDetectRequest(
+                    personId=stop.personTracked,
+                    visitDate=visit_date,
+                    feature_id=stop.id,
+                    feature_type="POINT",
+                    latitude=stop.latitude,
+                    longitude=stop.longitude,
+                    delay_time=float(stop.duration_sec),
+                )
+
+                detect_result = await self.suspicious_service.detect_and_save(
+                    payload=payload,
+                    auto_commit=False,
+                )
+
+                logger.info(
+                    "Suspicious client scan for stop id=%s LTO=%s: "
+                    "candidates=%s created=%s updated=%s",
+                    stop.id,
+                    personTracked,
+                    detect_result["candidateCount"],
+                    detect_result["createdCount"],
+                    detect_result["updatedCount"],
+                )
+
+            except Exception:
+                logger.exception(
+                    "Failed suspicious client detection for stop id=%s LTO=%s",
+                    stop.id,
+                    personTracked,
+                )

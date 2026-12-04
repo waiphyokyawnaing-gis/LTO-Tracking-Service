@@ -1,22 +1,25 @@
 from typing import List, Optional
-from datetime import datetime, time, timedelta, timezone, date
-from zoneinfo import ZoneInfo
+from datetime import datetime, time, timedelta, date
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import Date, select, desc, and_, func
 from app.models.tracking import TrackingHistory
 from app.repositories.route_repo.route_repo import RouteRepository
+from app.core.runtime_setting import RuntimeSettings
 
+
+runtime_settings = RuntimeSettings()
 
 class TrackingRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
         self.route_repo = RouteRepository(self.db)
+        self.runtime_settings = RuntimeSettings()
 
     async def get_last_tracking(self, lto_id: int) -> Optional[TrackingHistory]:
         stmt = (
             select(TrackingHistory)
-            .where(TrackingHistory.lto_id == lto_id)
-            .order_by(desc(TrackingHistory.recorded_at))
+            .where(TrackingHistory.personTracked == lto_id)
+            .order_by(desc(TrackingHistory.dtTracked))
             .limit(1)
         )
         result = await self.db.execute(stmt)
@@ -24,7 +27,7 @@ class TrackingRepository:
 
     async def get_tracking_history(
         self,
-        lto_id: int,
+        personTracked: int,
         start_time: datetime,
         end_time: datetime,
     ) -> list[TrackingHistory]:
@@ -32,12 +35,12 @@ class TrackingRepository:
         result = await self.db.execute(
             select(TrackingHistory)
             .where(
-                TrackingHistory.lto_id == lto_id,
-                TrackingHistory.recorded_at >= start_time,
-                TrackingHistory.recorded_at <= end_time,
+                TrackingHistory.personTracked == personTracked,
+                TrackingHistory.dtTracked >= start_time,
+                TrackingHistory.dtTracked <= end_time,
             )
             .order_by(
-                TrackingHistory.recorded_at.asc()
+                TrackingHistory.dtTracked.asc()
             )
         )
 
@@ -47,56 +50,61 @@ class TrackingRepository:
         """
         Fetch the latest TrackingHistory record for each LTO
         recorded during the current Myanmar day.
+
+        Database:
+            TIMESTAMP WITHOUT TIME ZONE
+
+        Timezone:
+            Asia/Yangon
         """
 
-        myanmar_tz = ZoneInfo("Asia/Yangon")
-        now_myanmar = datetime.now(myanmar_tz)
+        # Current Myanmar local date
+        today = self.runtime_settings.get_today()
 
-        # Start and end of the current Myanmar day
+        # Myanmar day boundaries (naive datetime)
         start_myanmar = datetime.combine(
-            now_myanmar.date(),
+            today,
             time.min,
-            tzinfo=myanmar_tz,
         )
 
         end_myanmar = start_myanmar + timedelta(days=1)
 
-        # Convert Myanmar day boundaries to UTC
-        start_utc = start_myanmar.astimezone(timezone.utc)
-        end_utc = end_myanmar.astimezone(timezone.utc)
-
-        # Find the latest recorded_at for each LTO within today
+        # Find the latest tracking record for each LTO
         subq = (
             select(
-                TrackingHistory.lto_id,
+                TrackingHistory.personTracked.label("lto_id"),
                 func.max(
-                    TrackingHistory.recorded_at
+                    TrackingHistory.dtTracked
                 ).label("max_recorded_at"),
             )
             .where(
-                TrackingHistory.recorded_at >= start_utc,
-                TrackingHistory.recorded_at < end_utc,
+                TrackingHistory.dtTracked >= start_myanmar,
+                TrackingHistory.dtTracked < end_myanmar,
             )
-            .group_by(TrackingHistory.lto_id)
+            .group_by(
+                TrackingHistory.personTracked
+            )
             .subquery()
         )
 
-        # Retrieve the complete latest record for each LTO
+        # Retrieve complete latest tracking records
         stmt = (
             select(TrackingHistory)
             .join(
                 subq,
                 and_(
-                    TrackingHistory.lto_id == subq.c.lto_id,
-                    TrackingHistory.recorded_at
-                    == subq.c.max_recorded_at,
+                    TrackingHistory.personTracked == subq.c.lto_id,
+                    TrackingHistory.dtTracked == subq.c.max_recorded_at,
                 ),
+            )
+            .order_by(
+                TrackingHistory.personTracked.asc()
             )
         )
 
-        res = await self.db.execute(stmt)
+        result = await self.db.execute(stmt)
 
-        return list(res.scalars().all())
+        return list(result.scalars().all())
 
     async def get_latest_histories(self) -> List[TrackingHistory]:
         """Fetches the most recent TrackingHistory record for each lto_id."""
@@ -104,10 +112,10 @@ class TrackingRepository:
         # 1. Subquery to find the latest recorded_at for each lto_id
         subq = (
             select(
-                TrackingHistory.lto_id,
-                func.max(TrackingHistory.recorded_at).label("max_recorded_at")
+                TrackingHistory.personTracked.label("lto_id"),
+                func.max(TrackingHistory.dtTracked).label("max_recorded_at")
             )
-            .group_by(TrackingHistory.lto_id)
+            .group_by(TrackingHistory.personTracked)
             .subquery()
         )
 
@@ -117,8 +125,8 @@ class TrackingRepository:
             .join(
                 subq,
                 and_(
-                    TrackingHistory.lto_id == subq.c.lto_id,
-                    TrackingHistory.recorded_at == subq.c.max_recorded_at
+                    TrackingHistory.personTracked == subq.c.lto_id,
+                    TrackingHistory.dtTracked == subq.c.max_recorded_at
                 )
             )
         )
@@ -137,10 +145,10 @@ class TrackingRepository:
         result = await db.execute(
             select(TrackingHistory)
             .where(
-                TrackingHistory.lto_id == lto_id,
-                TrackingHistory.dt_tracked == tracking_date,
+                TrackingHistory.personTracked == lto_id,
+                TrackingHistory.dtTracked == tracking_date,
             )
-            .order_by(TrackingHistory.recorded_at.asc())
+            .order_by(TrackingHistory.dtTracked.asc())
         )
 
         return result.scalars().all()
@@ -148,7 +156,7 @@ class TrackingRepository:
     async def get_previous_tracking_history(
         self,
         lto_id: int,
-        before_time,
+        before_time: datetime,
     ):
         """
         Get exactly one tracking point immediately before before_time.
@@ -160,11 +168,11 @@ class TrackingRepository:
         stmt = (
             select(TrackingHistory)
             .where(
-                TrackingHistory.lto_id == lto_id,
-                TrackingHistory.recorded_at < before_time,
+                TrackingHistory.personTracked == lto_id,
+                TrackingHistory.dtTracked < before_time,
             )
             .order_by(
-                TrackingHistory.recorded_at.desc()
+                TrackingHistory.dtTracked.desc()
             )
             .limit(1)
         )

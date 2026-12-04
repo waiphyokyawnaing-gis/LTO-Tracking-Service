@@ -1,7 +1,9 @@
 import pytz
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta, time, date
 from zoneinfo import ZoneInfo
 from app.config import settings
+
+YANGON_TZ = pytz.timezone(settings.TIMEZONE)  # Use configured timezone
 
 
 def normalize_datetime(
@@ -15,16 +17,11 @@ def normalize_datetime(
 
     return dt
 
-
 def seconds_to_hours(seconds: float) -> float:
     return round(seconds / 3600.0, 2)
 
 def meters_to_km(meters: float) -> float:
     return round(meters / 1000.0, 2)
-
-
-YANGON_TZ = pytz.timezone('Asia/Yangon')
-MYANMAR_TZ = ZoneInfo("Asia/Yangon")
 
 def parse_and_convert_to_utc(dt_str: str) -> datetime:
     """Parses an ISO format string and ensures it is converted to UTC timezone-aware."""
@@ -38,7 +35,6 @@ def calculate_elapsed_seconds(start_dt: datetime, end_dt: datetime) -> int:
     """Returns elapsed seconds between two timezone-aware datetimes."""
     return int((end_dt - start_dt).total_seconds())
 
-
 # =========================================================
 # TIMEZONE
 # =========================================================
@@ -48,7 +44,7 @@ def get_myanmar_tz() -> ZoneInfo:
         Return configured Myanmar timezone.
         """
 
-        return ZoneInfo(settings.MYANMAR_TZ)
+        return ZoneInfo(settings.TIMEZONE)
 
 def to_utc(dt: datetime | None) -> datetime | None:
         """
@@ -59,17 +55,11 @@ def to_utc(dt: datetime | None) -> datetime | None:
 
         Examples:
 
-        2026-09-01 09:26:23
-            ->
-        2026-09-01 02:56:23+00:00
+        2026-09-01 09:26:23         ->        2026-09-01 02:56:23+00:00
 
-        2026-09-01 09:26:23+06:30
-            ->
-        2026-09-01 02:56:23+00:00
+        2026-09-01 09:26:23+06:30   ->        2026-09-01 02:56:23+00:00
 
-        2026-09-01 02:56:23+00:00
-            ->
-        2026-09-01 02:56:23+00:00
+        2026-09-01 02:56:23+00:00   ->        2026-09-01 02:56:23+00:00
         """
 
         if dt is None:
@@ -104,3 +94,34 @@ def to_myanmar(dt: datetime | None) -> datetime | None:
         return dt.astimezone(
             get_myanmar_tz()
         )
+
+def now_myanmar() -> datetime:
+    """Return Myanmar local time without timezone information."""
+    return datetime.now(settings.TIMEZONE).replace(tzinfo=None)
+
+def to_myanmar_naive(dt: datetime) -> datetime:
+    """Normalize datetime to Myanmar local time without timezone."""
+
+    if isinstance(dt, str):
+        dt = datetime.fromisoformat(dt)
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=settings.TIMEZONE)
+
+    return dt.astimezone(settings.TIMEZONE).replace(tzinfo=None)
+
+def get_myanmar_day_range(
+    target_date: date | None = None,
+) -> tuple[datetime, datetime]:
+
+    if target_date is None:
+        target_date = now_myanmar().date()
+
+    day_start = datetime.combine(
+        target_date,
+        time.min,
+    )
+
+    day_end = day_start + timedelta(days=1)
+
+    return day_start, day_end

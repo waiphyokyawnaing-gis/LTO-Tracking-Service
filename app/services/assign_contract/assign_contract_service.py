@@ -1,14 +1,12 @@
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
-
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.models.assign_contract import LtoAssignContract  
 from app.schemas.assign_contract import LtoAssignContractCreate
+from app.config import settings
 
-MYANMAR_TZ = ZoneInfo("Asia/Yangon")
-
+TIMEZONE = ZoneInfo(settings.TIMEZONE)  # Use configured timezone
 
 class AssignContractService:
     def __init__(self, db: AsyncSession):
@@ -18,7 +16,7 @@ class AssignContractService:
         self,
         items: list[LtoAssignContractCreate],
     ) -> list[LtoAssignContract]:
-        now = datetime.now(MYANMAR_TZ).replace(tzinfo=None)
+        now = datetime.now(TIMEZONE).replace(tzinfo=None)
 
         records = [
             LtoAssignContract(

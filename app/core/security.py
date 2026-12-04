@@ -1,20 +1,20 @@
 import hashlib
 import secrets
-from datetime import datetime
 from zoneinfo import ZoneInfo
-
+from datetime import datetime
 from fastapi import Depends, HTTPException, Security, status
 from fastapi.security import APIKeyHeader
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-
+from app.config import settings
 from app.database import get_db
 from app.models.api_key import ApiKey
 
 KEY_PREFIX = "trk_live_"
+TIMEZONE = ZoneInfo(settings.TIMEZONE)  # Use configured timezone
 
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
-MYANMAR_TZ = ZoneInfo("Asia/Yangon")
+
 
 
 def hash_api_key(raw_key: str) -> str:
@@ -38,7 +38,7 @@ async def verify_api_key(
     result = await db.execute(stmt)
     api_key = result.scalar_one_or_none()
 
-    now = datetime.now(MYANMAR_TZ).replace(tzinfo=None)
+    now = datetime.now(TIMEZONE).replace(tzinfo=None)
     if api_key is None or (api_key.expires_at and api_key.expires_at < now):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

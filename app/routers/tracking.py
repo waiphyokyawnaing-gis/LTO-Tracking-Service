@@ -4,12 +4,11 @@ from datetime import datetime
 from typing import List
 
 from app.database import get_db
-from app.services.tracking_service.tracking_update import TrackingPointService
+from app.services.tracking_service.tracking_update import TrackingService
 from app.schemas.tracking import (
     BatchLocationUpdateSchema, CurrentLocationResponse, 
     HistoryPointResponse, TrackingSummaryResponse
 )
-from app.services.tracking_service.tracking_service import TrackingService
 from app.repositories.tracking_repo.tracking_current_repository import TrackingCurrentRepository
 from app.core.security import verify_api_key
 from app.models.api_key import ApiKey
@@ -20,13 +19,13 @@ router = APIRouter(prefix="/tracking", tags=["1. Tracking API"])
 @router.post("/update", status_code=status.HTTP_202_ACCEPTED,
               dependencies=[Depends(verify_api_key)])
 async def update_tracking(db: AsyncSession = Depends(get_db), data: BatchLocationUpdateSchema = None ):
-    await TrackingPointService.process_location_updates(db, data)
+    await TrackingService.process_location_updates(db, data)
     return {"status": "success", "processed_points": len(data.points)}
 
 @router.get("/current", response_model=List[CurrentLocationResponse],
               dependencies=[Depends(verify_api_key)])
 async def get_all_current_locations(db: AsyncSession = Depends(get_db)):
-    return await TrackingPointService.get_current_locations(db)
+    return await TrackingService.get_current_locations(db)
 
 @router.get("/current/{lto_id}", response_model=CurrentLocationResponse,
             dependencies=[Depends(verify_api_key)])
@@ -35,6 +34,7 @@ async def get_lto_current_location(lto_id: int, db: AsyncSession = Depends(get_d
     if not loc:
         raise HTTPException(status_code=404, detail="LTO location not found")
     return loc
+
 
 @router.get("/history/{lto_id}", response_model=List[HistoryPointResponse],
             dependencies=[Depends(verify_api_key)])

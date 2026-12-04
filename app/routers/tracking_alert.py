@@ -38,16 +38,16 @@ async def get_open_alerts(db: AsyncSession = Depends(get_db)):
     return open_alerts
 
 
-@router.post("/close/{lto_id}", 
+@router.post("/close/{personTracked}", 
              status_code=status.HTTP_200_OK,
              dependencies=[Depends(verify_api_key)])
-async def close_open_alert_manually(lto_id: int, db: AsyncSession = Depends(get_db)):
+async def close_open_alert_manually(personTracked: int, db: AsyncSession = Depends(get_db)):
     """Manually force close any OPEN offline alert for a specific LTO."""
     service = TrackingAlertService(db)
-    open_alert = await service.alert_repo.get_open_alert(lto_id)
+    open_alert = await service.alert_repo.get_open_alert(personTracked)
     MMT = ZoneInfo("Asia/Yangon")
     if open_alert:
         await service.alert_repo.close_alert(open_alert, datetime.now(MMT))
         await db.commit()
-        return {"status": "success", "message": f"Alert for LTO {lto_id} closed."}
-    return {"status": "info", "message": f"No OPEN alert found for LTO {lto_id}."}
+        return {"status": "success", "message": f"Alert for LTO {personTracked} closed."}
+    return {"status": "info", "message": f"No OPEN alert found for LTO {personTracked}."}

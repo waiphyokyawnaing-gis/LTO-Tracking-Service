@@ -3,14 +3,15 @@ from datetime import datetime
 from typing import Optional
 
 class StopResponse(BaseModel):
-    stop_id: int
-    lto_id: int
-    stop_latitude: float
-    stop_longitude: float
-    start_time: datetime
-    end_time: Optional[datetime]
+    id: int
+    personTracked: int
+    latitude: float
+    longitude: float
+    startTime: datetime
+    endTime: Optional[datetime]
     duration_sec: int
     status: str
+    eventType: str
 
     class Config:
         from_attributes = True

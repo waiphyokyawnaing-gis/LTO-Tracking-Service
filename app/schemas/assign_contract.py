@@ -1,19 +1,13 @@
 from datetime import datetime
-from typing import Literal, Optional
 from zoneinfo import ZoneInfo
-
+from typing import Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from app.utils.datetime import to_myanmar_naive
+from app.config import settings
 
-MYANMAR_TZ = ZoneInfo("Asia/Yangon")
+TIMEZONE = ZoneInfo(settings.TIMEZONE)  # Use configured timezone
+
 HomeLocationStatusType = Literal["ACTUAL_HOME", "WARD_VILLAGE"]
-
-
-def _to_naive_myanmar_dt(value: datetime | None) -> datetime | None:
-    if value is None:
-        return None
-    if value.tzinfo is not None:
-        return value.astimezone(MYANMAR_TZ).replace(tzinfo=None)
-    return value
 
 
 class LtoAssignContractCreate(BaseModel):
@@ -31,7 +25,7 @@ class LtoAssignContractCreate(BaseModel):
     @field_validator("assignedDate", "dueDate", mode="after")
     @classmethod
     def normalize_datetimes(cls, value: datetime | None) -> datetime | None:
-        return _to_naive_myanmar_dt(value)
+        return to_myanmar_naive(value)
 
 
 class LtoAssignContractResponse(BaseModel):

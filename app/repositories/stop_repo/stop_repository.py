@@ -1,19 +1,24 @@
 from typing import Optional
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, and_
-from app.models.stops import Stop
+from app.models.stops import LitDelayOfflineTracking
 from app.core.constants import StopStatus
+from app.config import settings
+
+TIMEZONE = ZoneInfo(settings.TIMEZONE)  # Use configured timezone
 
 class StopRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def get_open_stop(self, lto_id: int) -> Optional[Stop]:
-        stmt = select(Stop).where(
+    async def get_open_stop(self, personTracked: int) -> Optional[LitDelayOfflineTracking]:
+        stmt = select(LitDelayOfflineTracking).where(
             and_(
-                Stop.lto_id == lto_id,
-                Stop.status == StopStatus.OPEN.value
+                LitDelayOfflineTracking.personTracked == personTracked,
+                LitDelayOfflineTracking.status == StopStatus.OPEN.value,
+                LitDelayOfflineTracking.eventType == "STOP"
             )
         )
         res = await self.db.execute(stmt)
@@ -21,25 +26,26 @@ class StopRepository:
 
     async def create_stop(
         self,
-        lto_id,
-        lat,
-        lon,
-        start_time,
-        end_time,
-        duration_sec,
-        start_tracking_id,
-        end_tracking_id,
+        personTracked: int,
+        lat: float,
+        lon: float,
+        startTime: datetime,
+        endTime: datetime,
+        duration_sec: int,
+        startTrackingId: int,
+        endTrackingId: int,
     ):
-        stop = Stop(
-            lto_id=lto_id,
-            stop_latitude=lat,
-            stop_longitude=lon,
-            start_time=start_time,
-            end_time=end_time,
+        stop = LitDelayOfflineTracking(
+            personTracked=personTracked,
+            latitude=lat,
+            longitude=lon,
+            startTime=startTime,
+            endTime=endTime,
             duration_sec=duration_sec,
-            start_tracking_id=start_tracking_id,
-            end_tracking_id=end_tracking_id,
+            startTrackingId=startTrackingId,
+            endTrackingId=endTrackingId,
             status=StopStatus.CLOSED.value,
+            eventType="STOP"
         )
 
         self.db.add(stop)
@@ -49,55 +55,57 @@ class StopRepository:
     async def update_stop(
         self,
         stop,
-        end_time,
-        duration_sec,
-        end_tracking_id=None,
+        endTime: datetime,
+        duration_sec: int,
+        endTrackingId: int = None,
     ):
-        stop.end_time = end_time
+        stop.endTime = endTime
         stop.duration_sec = duration_sec
 
-        if end_tracking_id is not None:
-            stop.end_tracking_id = end_tracking_id
+        if endTrackingId is not None:
+            stop.endTrackingId = endTrackingId
 
         return stop
 
     async def get_stop_by_start_tracking_id(
         self,
-        lto_id: int,
+        personTracked: int,
         start_tracking_id: int,
     ):
         result = await self.db.execute(
-            select(Stop)
+            select(LitDelayOfflineTracking)
             .where(
-                Stop.lto_id == lto_id,
-                Stop.start_tracking_id == start_tracking_id,
+                LitDelayOfflineTracking.personTracked == personTracked,
+                LitDelayOfflineTracking.startTrackingId == start_tracking_id,
+                LitDelayOfflineTracking.eventType == "STOP"
             )
             .limit(1)
         )
 
         return result.scalar_one_or_none()
 
-    async def close_stop(self, stop: Stop, end_time: datetime):
+    async def close_stop(self, stop: LitDelayOfflineTracking, end_time: datetime):
         stop.status = StopStatus.CLOSED.value
-        stop.end_time = end_time
-        stop.duration_sec = int((end_time - stop.start_time).total_seconds())
-        stop.updated_at = datetime.now(timezone.utc)
+        stop.endTime = end_time
+        stop.duration_sec = int((end_time - stop.startTime).total_seconds())
+        stop.updatedAt = datetime.now(TIMEZONE).replace(tzinfo=None)
 
     async def get_closed_stop_by_date_range(
         self,
-        lto_id: int,
-        start_time: datetime,
-        end_time: datetime,
-    ) -> list[Stop]:
+        personTracked: int,
+        startTime: datetime,
+        endTime: datetime,
+    ) -> list[LitDelayOfflineTracking]:
         result = await self.db.execute(
-            select(Stop)
+            select(LitDelayOfflineTracking)
             .where(
-                Stop.lto_id == lto_id,
-                Stop.start_time >= start_time,
-                Stop.end_time <= end_time,
-                Stop.status == StopStatus.CLOSED.value
+                LitDelayOfflineTracking.personTracked == personTracked,
+                LitDelayOfflineTracking.startTime >= startTime,
+                LitDelayOfflineTracking.endTime <= endTime,
+                LitDelayOfflineTracking.status == StopStatus.CLOSED.value,
+                LitDelayOfflineTracking.eventType == "STOP"
             )
-            .order_by(Stop.start_time.asc())
+            .order_by(LitDelayOfflineTracking.startTime.asc())
         )
 
         return list(result.scalars().all())

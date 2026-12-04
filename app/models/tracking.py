@@ -3,6 +3,9 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Integer, Float, DateTime, Column, Index, String, Date
 from app.database import Base
 from app.core.constants import TrackingPointType
+from app.config import settings
+
+TIMEZONE = ZoneInfo(settings.TIMEZONE)  # Use configured timezone
 
 class TrackingCurrent(Base):
     __tablename__ = "tbl_LitTrackingCurrent"
@@ -17,7 +20,7 @@ class TrackingCurrent(Base):
     dtTracked = Column(DateTime(timezone=False), nullable=False, index=True)
     dtUpdated = Column(DateTime(timezone=False), 
                        nullable=False, 
-                       default=lambda: datetime.now(ZoneInfo("Asia/Myanmar")))
+                       default=lambda: datetime.now(TIMEZONE).replace(tzinfo=None))
 
     
 
@@ -42,7 +45,7 @@ class TrackingHistory(Base):
     dtTracked = Column(DateTime(timezone=False), nullable=False, index=True)
     dtUpdated = Column(DateTime(timezone=False), 
                        nullable=False, 
-                       default=lambda: datetime.now(ZoneInfo("Asia/Myanmar")))
+                       default=lambda: datetime.now(TIMEZONE).replace(tzinfo=None))
 
     __table_args__ = (
         Index("idx_tracking_history_person_time", "personTracked", "dtTracked"),

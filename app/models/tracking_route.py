@@ -4,6 +4,9 @@ from geoalchemy2 import Geometry
 from sqlalchemy import Integer, Float, DateTime, Column, String, Date
 from app.database import Base
 from app.core.constants import TrackingRouteStatus
+from app.config import settings
+
+TIMEZONE = ZoneInfo(settings.TIMEZONE)  # Use configured timezone
 
 class CurrentRoute(Base):
     __tablename__ = "tbl_LitTrackingCurrentRoute"
@@ -23,10 +26,10 @@ class CurrentRoute(Base):
     trackingPointCount = Column(Integer, nullable=False)
     dtCreated = Column(DateTime(timezone=False), 
                        nullable=False, 
-                       default=lambda: datetime.now(ZoneInfo("Asia/Myanmar")))
+                       default=lambda: datetime.now(TIMEZONE).replace(tzinfo=None))
     updatedAt = Column(DateTime(timezone=False), 
                            nullable=False, 
-                           default=lambda: datetime.now(ZoneInfo("Asia/Myanmar")))
+                           default=lambda: datetime.now(TIMEZONE).replace(tzinfo=None))
     route_geom = Column(Geometry('LINESTRING', srid=4326), nullable=False)
 
 class DailyRoute(Base):
@@ -47,8 +50,8 @@ class DailyRoute(Base):
     trackingPointCount = Column(Integer, nullable=False)
     dtCreated = Column(DateTime(timezone=False), 
                        nullable=False, 
-                       default=lambda: datetime.now(ZoneInfo("Asia/Myanmar")))
+                       default=lambda: datetime.now(TIMEZONE).replace(tzinfo=None))
     updatedAt = Column(DateTime(timezone=False), 
                            nullable=False, 
-                           default=lambda: datetime.now(ZoneInfo("Asia/Myanmar")))
+                           default=lambda: datetime.now(TIMEZONE).replace(tzinfo=None))
     route_geom = Column(Geometry('LINESTRING', srid=4326), nullable=False)

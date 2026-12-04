@@ -4,15 +4,16 @@ from typing import Optional
 
 class AlertResponse(BaseModel):
     id: int
-    lto_id: int
-    alert_type: str
+    personTracked: int
+    alertType: str
     severity: str
-    start_time: datetime
-    end_time: Optional[datetime]
+    startTime: datetime
+    endTime: Optional[datetime]
     duration_sec: int
     status: str
-    tracking_latitude: Optional[float]
-    tracking_longitude: Optional[float]
+    latitude: Optional[float]
+    longitude: Optional[float]
+    eventType: str
 
     class Config:
         from_attributes = True

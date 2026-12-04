@@ -1,21 +1,17 @@
 import logging
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
-
+from app.core.runtime_setting import RuntimeSettings
 from app.database import AsyncSessionLocal
 from app.services.tracking_service.tracking_route import RouteService
 
+
 logger = logging.getLogger(__name__)
 
-MYANMAR_TZ = ZoneInfo("Asia/Yangon")
 
+services_runtime = RuntimeSettings()
 
 async def run_route_generator():
 
-    plan_date = datetime.strptime(
-        "2026-11-11",
-        "%Y-%m-%d"
-    ).date()
+    plan_date = services_runtime.get_today()  # Use the current date from RuntimeSettings
 
     logger.info("========== ROUTE GENERATOR START ==========")
     logger.info("Testing plan date: %s", plan_date)

@@ -1,47 +1,92 @@
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, Float, DateTime, String, Index
-from geoalchemy2 import Geometry
+from zoneinfo import ZoneInfo
+from sqlalchemy import Column, Integer, Float, DateTime, String
 from app.database import Base
-from app.core.constants import StopStatus
+from datetime import datetime
+from sqlalchemy import (
+    Column,
+    Integer,
+    Float,
+    String,
+    DateTime
+)
+from app.config import settings
 
-class Stop(Base):
-    __tablename__ = "tbl_lto_stops"
 
-    stop_id = Column(Integer, primary_key=True, autoincrement=True)
-    lto_id = Column(Integer, nullable=False, index=True)
-    stop_latitude = Column(Float, nullable=False)
-    stop_longitude = Column(Float, nullable=False)
+TIMEZONE = ZoneInfo(settings.TIMEZONE)  # Use configured timezone
 
-    start_time = Column(DateTime(timezone=True), nullable=False)
-    end_time = Column(DateTime(timezone=True), nullable=True)
-    duration_sec = Column(Integer, nullable=False, default=0)
+class LitDelayOfflineTracking(Base):
+    __tablename__ = "tbl_LitDelayOfflineTracking"
 
-    start_tracking_id = Column(Integer, nullable=False)
-    end_tracking_id = Column(Integer, nullable=True)
+    # =====================================================
+    # Primary Key
+    # =====================================================
+    id = Column(Integer, primary_key=True, autoincrement=True)
 
+    # =====================================================
+    # LTO Information
+    # =====================================================
+    personTracked = Column(Integer, nullable=False, index=True)
+
+    # STOP / OFFLINE / GPS_DELAY
+    eventType = Column(String(30), nullable=False, index=True)
+
+    # OPEN / CLOSED
     status = Column(
         String(20),
         nullable=False,
-        default=StopStatus.OPEN.value,
+        default="OPEN",
         index=True,
     )
 
-    stop_type = Column(String(20), nullable=True)
-    visited_client = Column(String(20), nullable=True)
+    # =====================================================
+    # Location Information
+    # =====================================================
+    latitude = Column(Float, nullable=True)
+    longitude = Column(Float, nullable=True)
 
-    created_at = Column(
-        DateTime(timezone=True),
+    # =====================================================
+    # Event Time Information
+    # =====================================================
+    startTime = Column(DateTime(timezone=False), nullable=False)
+    endTime = Column(DateTime(timezone=False), nullable=True)
+
+    duration_sec = Column(Integer, nullable=False, default=0)
+
+    # =====================================================
+    # Tracking Reference
+    # =====================================================
+    startTrackingId = Column(Integer, nullable=True)
+    endTrackingId = Column(Integer, nullable=True)
+
+    # =====================================================
+    # STOP-specific Information
+    # =====================================================
+    stopType = Column(String(30), nullable=True)
+
+    # YES / NO or other business-defined values
+    visitedClient = Column(String(20), nullable=True)
+
+    # =====================================================
+    # OFFLINE / DELAY-specific Information
+    # =====================================================
+    alertType = Column(String(50), nullable=True)
+    # severity = Column(String(20), nullable=True)
+
+    # =====================================================
+    # Audit Information
+    # =====================================================
+    createdAt = Column(
+        DateTime(timezone=False),
         nullable=False,
-        default=lambda: datetime.now(timezone.utc),
+        default=lambda: datetime.now(TIMEZONE).replace(tzinfo=None),
     )
 
-    updated_at = Column(
-        DateTime(timezone=True),
+    updatedAt = Column(
+        DateTime(timezone=False),
         nullable=False,
-        default=lambda: datetime.now(timezone.utc),
-        onupdate=lambda: datetime.now(timezone.utc),
+        default=lambda: datetime.now(TIMEZONE).replace(tzinfo=None),
+        onupdate=lambda: datetime.now(TIMEZONE).replace(tzinfo=None),
     )
 
-    __table_args__ = (
-        Index("idx_stop_lto_open", "lto_id", "status"),
-    )
+    

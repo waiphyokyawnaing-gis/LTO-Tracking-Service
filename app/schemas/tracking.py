@@ -19,10 +19,10 @@ class CurrentLocationResponse(BaseModel):
     personTracked: int
     currentLatitude: float
     currentLongitude: float
-    trackingAccuracy: float
-    calculated_speed_kmh: Optional[float]
+    trackingAccuracy: float    
     trackingHeading: Optional[float]
     batteryPercentage: Optional[int]
+    trackingSpeed: Optional[float]
     dtTracked: datetime
 
     class Config:

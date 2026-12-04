@@ -8,16 +8,16 @@ from app.config import settings
 from app.models.tracking import TrackingHistory
 
 
-MYANMAR_TZ = ZoneInfo("Asia/Yangon")
+TIMEZONE = ZoneInfo(settings.TIMEZONE)  # Use configured timezone
 
 
 def ensure_myanmar_time(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         # Incoming value is already Myanmar local time
-        return dt.replace(tzinfo=MYANMAR_TZ)
+        return dt.replace(tzinfo=TIMEZONE).replace(tzinfo=None)
 
     # If it already has a timezone, convert it to Myanmar time
-    return dt.astimezone(MYANMAR_TZ)
+    return dt.astimezone(TIMEZONE).replace(tzinfo=None)
 
 def calculate_tracking_metrics(
     previous_point,

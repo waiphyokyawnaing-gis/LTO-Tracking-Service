@@ -16,6 +16,8 @@ class Settings(BaseSettings):
 
     # Timezone settings 
     MYANMAR_TZ: str = "Asia/Yangon"
+
+    TIMEZONE: str = "Asia/Yangon"
 #----------------------------------------------------------------    
 ##### -------MOVEMENT CLASSIFICATION THRESHOLDS----------- ######
 #----------------------------------------------------------------
