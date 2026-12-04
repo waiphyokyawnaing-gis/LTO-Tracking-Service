@@ -4,7 +4,7 @@ from app.config import settings
 
 class RuntimeSettings:
 
-    USE_FIXED_DATETIME: bool = True
+    USE_FIXED_DATETIME: bool = False
 
     FIXED_DATETIME = datetime(
         2026, 11, 11, 9, 0, 0,
