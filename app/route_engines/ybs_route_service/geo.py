@@ -694,7 +694,7 @@ def build_transfer_route(db, route):
         "total_duration_sec": total_duration_sec,
         "bus_stop_count": total_bus_stop_count,
 
-        "service_ids": f"{origin["service_id"]}, {destination["service_id"]}",    
+        "service_ids": f"{origin['service_id']}, {destination['service_id']}",    
 
         "transfer": transfer,
 

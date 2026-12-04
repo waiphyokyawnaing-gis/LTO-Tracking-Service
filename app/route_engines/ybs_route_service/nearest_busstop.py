@@ -152,7 +152,7 @@ def get_nearest_stops_for_origin(
                 stop["name_en"],
 
             "address":
-                (f"{stop["road_en"]}, {stop["township"]}"),
+                (f"{stop['road_en']}, {stop['township']}"),
 
             "station_id":
                 stop["station_id"],
@@ -284,7 +284,7 @@ def get_nearest_stops_for_destination(
                 stop["name_en"],
 
             "address":
-                (f"{stop["road_en"]}, {stop["township"]}"),
+                (f"{stop['road_en']}, {stop['township']}"),
 
             "station_id":
                 stop["station_id"],

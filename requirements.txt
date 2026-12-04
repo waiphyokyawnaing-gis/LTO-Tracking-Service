@@ -32,5 +32,6 @@ alphashape>=1.2.0
 pyproj>=3.6.0
 pytz>=2024.1
 exifread
+Pillow>=10.0.0
 tzdata
 asyncio
