@@ -3,7 +3,7 @@ import secrets
 from zoneinfo import ZoneInfo
 from datetime import datetime
 
-from fastapi import Depends, HTTPException, Security, status
+from fastapi import Depends, HTTPException, Request, Security, status
 from fastapi.security import APIKeyHeader
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,8 +15,8 @@ from app.models.api_key import ApiKey
 KEY_PREFIX = "trk_live_"
 TIMEZONE = ZoneInfo(settings.TIMEZONE)
 
-# HTTP header names are case-insensitive; clients may send x-api-key or X-API-Key.
-api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+# Shown in /docs Authorize dialog. Clients may still send x-api-key (case-insensitive).
+api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False, scheme_name="APIKey")
 
 
 def hash_api_key(raw_key: str) -> str:
@@ -24,32 +24,68 @@ def hash_api_key(raw_key: str) -> str:
 
 
 def _is_env_api_key(raw_key: str) -> bool:
-    """Accept the static API_KEY from settings/.env."""
     expected = (settings.API_KEY or "").strip()
     if not expected:
         return False
     return secrets.compare_digest(raw_key.strip(), expected)
 
 
+def _extract_api_key(request: Request, header_value: str | None) -> str | None:
+    """Resolve API key from several common client/proxy styles."""
+    candidates: list[str] = []
+
+    if header_value:
+        candidates.append(header_value)
+
+    # Explicit header aliases (some gateways/proxies rename headers)
+    for name in ("x-api-key", "X-API-Key", "api-key", "Api-Key"):
+        value = request.headers.get(name)
+        if value:
+            candidates.append(value)
+
+    auth = request.headers.get("authorization") or request.headers.get("Authorization")
+    if auth:
+        parts = auth.split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() in {"bearer", "apikey", "api-key"}:
+            candidates.append(parts[1])
+        elif len(parts) == 1:
+            candidates.append(parts[0])
+
+    # Useful for quick /docs or curl checks if header is blocked
+    query_key = request.query_params.get("api_key")
+    if query_key:
+        candidates.append(query_key)
+
+    for value in candidates:
+        cleaned = value.strip().strip('"').strip("'")
+        if cleaned:
+            return cleaned
+    return None
+
+
 async def verify_api_key(
+    request: Request,
     raw_key: str | None = Security(api_key_header),
     db: AsyncSession = Depends(get_db),
 ) -> ApiKey | dict:
-    if not raw_key or not raw_key.strip():
+    resolved = _extract_api_key(request, raw_key)
+    if not resolved:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing X-API-Key header",
+            detail=(
+                "Missing API key. Send header X-API-Key, or Authorization: Bearer <key>. "
+                "In /docs click Authorize and paste only the key value."
+            ),
+            headers={"WWW-Authenticate": "ApiKey"},
         )
 
-    raw_key = raw_key.strip()
-
-    # 1) Static key from .env / compose (most common client setup)
-    if _is_env_api_key(raw_key):
+    # 1) Static key from .env / compose
+    if _is_env_api_key(resolved):
         return {"name": "env-api-key", "source": "settings.API_KEY"}
 
-    # 2) DB-backed keys (trk_live_... hashed in api_keys)
+    # 2) DB-backed keys
     stmt = select(ApiKey).where(
-        ApiKey.key_hash == hash_api_key(raw_key),
+        ApiKey.key_hash == hash_api_key(resolved),
         ApiKey.is_active.is_(True),
     )
     result = await db.execute(stmt)

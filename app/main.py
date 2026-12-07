@@ -1,4 +1,5 @@
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 import json
 import logging
@@ -40,8 +41,22 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version="1.1.0",
-    description="Event-Driven Real-Time LTO Tracking Engine",
-    lifespan=lifespan
+    description=(
+        "Event-Driven Real-Time LTO Tracking Engine.\n\n"
+        "Auth: click **Authorize**, paste API key only into `X-API-Key` "
+        "(do not include the header name)."
+    ),
+    lifespan=lifespan,
+    swagger_ui_parameters={"persistAuthorization": True},
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["*"],
 )
 
 # Register all Routers
