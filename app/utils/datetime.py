@@ -97,18 +97,21 @@ def to_myanmar(dt: datetime | None) -> datetime | None:
 
 def now_myanmar() -> datetime:
     """Return Myanmar local time without timezone information."""
-    return datetime.now(settings.TIMEZONE).replace(tzinfo=None)
+    return datetime.now(get_myanmar_tz()).replace(tzinfo=None)
 
 def to_myanmar_naive(dt: datetime) -> datetime:
     """Normalize datetime to Myanmar local time without timezone."""
 
+    tz = get_myanmar_tz()
+
     if isinstance(dt, str):
-        dt = datetime.fromisoformat(dt)
+        # Support trailing Z from clients / JSON payloads
+        dt = datetime.fromisoformat(dt.replace("Z", "+00:00"))
 
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=settings.TIMEZONE)
+        dt = dt.replace(tzinfo=tz)
 
-    return dt.astimezone(settings.TIMEZONE).replace(tzinfo=None)
+    return dt.astimezone(tz).replace(tzinfo=None)
 
 def get_myanmar_day_range(
     target_date: date | None = None,
