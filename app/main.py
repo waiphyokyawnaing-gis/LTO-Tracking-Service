@@ -15,7 +15,8 @@ from app.routers import (
     tracking_alert,
     tracking_route,
     assign_contract,
-    suspicious_client)
+    suspicious_client,
+    replay)
 from app.scheduler.scheduler import start_scheduler, scheduler
 from app.services.websocket_manager import ws_manager
 
@@ -38,16 +39,96 @@ async def lifespan(app: FastAPI):
     scheduler.shutdown(wait=False)
     await ws_manager.shutdown()
 
+openapi_tags = [
+    {
+        "name": "1. Tracking API",
+        "description": "GPS tracking data ingestion, real-time movement monitoring, tracking event classification, and field staff location services."
+    },
+    {
+        "name": "2. Route Planning API",
+        "description": "Daily route generation, travel mode selection, route optimization, route submission, review, approval, and route visualization."
+    },
+    {
+        "name": "3. Route Replay API",
+        "description": "Historical GPS route reconstruction, road-network matching, GPS point interpolation, and historical movement playback."
+    }
+]
+
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version="1.1.0",
     description=(
-        "Event-Driven Real-Time LTO Tracking Engine.\n\n"
-        "Auth: click **Authorize**, paste API key only into `X-API-Key` "
-        "(do not include the header name)."
-    ),
+        """
+# Event-Driven Real-Time LTO Tracking Engine
+
+The **LTO Tracking Service** is an intelligent, event-driven geospatial tracking and operational management platform designed to monitor, analyze, optimize, and manage field operations in real time.
+
+Built with **FastAPI, PostgreSQL, PostGIS, OSRM, Redis, and APScheduler**, the system provides a centralized backend for GPS tracking, location intelligence, automated route planning, movement analysis, field activity monitoring, and geospatial risk detection.
+
+The platform processes incoming GPS tracking data, evaluates movement events, identifies operational delays, reconstructs travel routes, and generates actionable insights to support field workforce management and business decision-making.
+
+It integrates real-time location processing with spatial database operations and routing intelligence to transform raw GPS coordinates into meaningful operational information.
+
+---
+
+## Core Capabilities
+
+- **Real-Time GPS Tracking:** Receive, validate, process, and store GPS location updates from field personnel.
+- **Event-Driven Tracking Analysis:** Identify and classify tracking events, including normal movement, delayed movement, offline periods, GPS jumps, tracking gaps, and distance-based updates.
+- **Route Reconstruction and Replay:** Reconstruct historical movement paths, match GPS points against road networks, and interpolate missing route points for smooth historical playback.
+- **Intelligent Route Planning:** Generate optimized daily field visit plans using spatial analysis, nearest-neighbor algorithms, route optimization, and OSRM routing services.
+- **Route and Travel Estimation:** Calculate travel distances, estimated durations, transportation modes, and optimized travel sequences.
+- **Current Route Monitoring:** Generate and monitor active field routes based on tracking activity and operational assignments.
+- **Stop and Visit Detection:** Analyze movement and stationary periods to identify potential stops and field visit activities.
+- **Geospatial Service Area Analysis:** Identify nearby unplanned contracts and calculate distance- or duration-based service areas.
+- **Suspicious Client Detection:** Identify potentially suspicious client locations through spatial proximity analysis, staff movement patterns, behavioral indicators, and business rules.
+- **Operational Analytics:** Provide tracking statistics, route performance indicators, movement summaries, and field activity insights.
+- **Automated Background Processing:** Execute scheduled tracking analysis, offline detection, route generation, and other operational processes.
+
+---
+
+## Technology Stack
+
+| Component | Technology |
+|---|---|
+| Backend Framework | FastAPI |
+| Database | PostgreSQL |
+| Geospatial Database | PostGIS |
+| Routing Engine | OSRM (Open Source Routing Machine) |
+| Caching and Event Infrastructure | Redis |
+| Background Scheduling | APScheduler |
+| Geospatial Processing | Spatial SQL, PostGIS Geography and Geometry |
+| API Documentation | OpenAPI / Swagger UI |
+
+---
+
+## System Objective
+
+The primary objective of the LTO Tracking Service is to establish a reliable, scalable, and intelligent geospatial infrastructure that improves field workforce visibility, operational efficiency, route utilization, client location intelligence, and data-driven decision-making.
+
+The system transforms raw GPS tracking information into structured movement events, optimized routes, geospatial insights, and operational intelligence through an integrated real-time processing architecture.
+
+---
+
+## System Development and Ownership
+
+**Project Supervisors:** ZAYAR PHYO and HEIN THURA
+
+**Designed and Developed By:** WAI PHYO KYAW NAING
+
+**Team:** IT APP
+
+**Organization:** Rent2Own Myanmar
+
+This platform is designed and developed to integrate geospatial intelligence, real-time GPS tracking, route optimization, and operational analytics into a centralized field workforce management system.
+
+---
+
+**© 2026 Wai Phyo Kyaw Naing. All rights reserved.**
+    """),
     lifespan=lifespan,
     swagger_ui_parameters={"persistAuthorization": True},
+    openapi_tags=openapi_tags
 )
 
 app.add_middleware(
@@ -61,10 +142,11 @@ app.add_middleware(
 
 # Register all Routers
 app.include_router(tracking.router)
+app.include_router(route_plan.router)
+app.include_router(replay.router)
 app.include_router(stops.router)
 app.include_router(tracking_alert.router)
-app.include_router(service_area.router)
-app.include_router(route_plan.router)
+# app.include_router(service_area.router)
 app.include_router(field_visit.router)
 app.include_router(tracking_route.router)
 app.include_router(assign_contract.router)
