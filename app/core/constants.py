@@ -69,8 +69,7 @@ class PhotoStatus(str, Enum):
 
 
 class HomeLocationStatus(str, Enum):
-    VERIFIED = "VFY"
-    ACTUAL_HOME = "HOM"
+    HOME = "HOM"
     WARD_VILLAGE = "WVL"    
     LOCATION_UNAVAILABLE = "LUA"
 
@@ -166,6 +165,10 @@ class AlertSeverity(str, Enum):
 class StopStatus(str, Enum):
     OPEN = "OPN"
     CLOSED = "CLS"
+
+class TravelUnit(str, Enum):
+    DISTANCE = "meters" 
+    DURATION = "seconds"
 
     @property
     def label(self) -> str:

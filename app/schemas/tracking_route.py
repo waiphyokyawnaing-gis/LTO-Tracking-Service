@@ -1,6 +1,7 @@
 from datetime import date, datetime
-from typing import Any, Optional
+from typing import Optional, Literal
 from pydantic import BaseModel
+
 
 
 class GeoJSONLineString(BaseModel):
@@ -63,3 +64,4 @@ class CurrentRouteSummaryResponse(BaseModel):
     continuousRoute: Optional[CurrentRouteItem] = None
     offlineRoutes: list[CurrentRouteItem] = []
     jumpRoutes: list[CurrentRouteItem] = []
+

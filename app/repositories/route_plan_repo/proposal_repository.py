@@ -10,8 +10,7 @@ def calculate_visit_duration(home_location_status: HomeLocationStatus | str | No
         return 10 * 60
 
     if home_location_status in {
-        HomeLocationStatus.VERIFIED,
-        HomeLocationStatus.ACTUAL_HOME,
+        HomeLocationStatus.HOME,
     }:
         return 5 * 60
 
@@ -25,8 +24,8 @@ class ProposalRepository:
 
     async def get_contract_location(
             self,
-            lto_id,
-            contract_id,
+            assigned_to,
+            case_id,
         ) -> dict | None:
             """
             Get contract home location.
@@ -34,13 +33,13 @@ class ProposalRepository:
 
             stmt = (
                 select(
-                    LtoAssignContract.home_longitude,
-                    LtoAssignContract.home_latitude,
-                    LtoAssignContract.home_location_status,
+                    LtoAssignContract.homeLongitude,
+                    LtoAssignContract.homeLatitude,
+                    LtoAssignContract.homeLocationStatus,
                 )
                 .where(
-                    LtoAssignContract.lto_id == lto_id,
-                    LtoAssignContract.contract_id == contract_id,
+                    LtoAssignContract.assignedTo == assigned_to,
+                    LtoAssignContract.caseId == case_id,
                 )
             )
 
@@ -52,19 +51,19 @@ class ProposalRepository:
                 return None
 
             return {
-                "contract_lat": (
-                    float(row.home_latitude)
-                    if row.home_latitude is not None
+                "home_lat": (
+                    float(row.homeLatitude)
+                    if row.homeLatitude is not None
                     else None
                 ),
 
-                "contract_lon": (
-                    float(row.home_longitude)
-                    if row.home_longitude is not None
+                "home_lon": (
+                    float(row.homeLongitude)
+                    if row.homeLongitude is not None
                     else None
                 ),
 
-                "home_status": row.home_location_status,
+                "home_status": row.homeLocationStatus,
             }
 
 

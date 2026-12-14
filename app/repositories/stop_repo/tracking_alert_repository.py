@@ -14,10 +14,10 @@ class TrackingAlertRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def get_open_alert(self, person_tracked: int) -> Optional[LitDelayOfflineTracking]:
+    async def get_open_alert(self, personTracked: int) -> Optional[LitDelayOfflineTracking]:
         stmt = select(LitDelayOfflineTracking).where(
             and_(
-                LitDelayOfflineTracking.personTracked == person_tracked,
+                LitDelayOfflineTracking.personTracked == personTracked,
                 LitDelayOfflineTracking.status == AlertStatus.OPEN.value,
                 LitDelayOfflineTracking.eventType == "OFFLINE"
             )
@@ -34,11 +34,11 @@ class TrackingAlertRepository:
         return list(res.scalars().all())
 
     async def create_alert(
-        self, person_tracked: int, alert_type: str, severity: str, 
+        self, personTracked: int, alert_type: str, severity: str, 
         start_time: datetime, duration_sec: int, lat: float, lon: float
     ) -> LitDelayOfflineTracking:
         alert = LitDelayOfflineTracking(
-            personTracked=person_tracked,
+            personTracked=personTracked,
             alertType=alert_type,
             severity=severity,
             startTime=start_time,

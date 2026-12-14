@@ -1,4 +1,4 @@
-import httpx, asyncio
+import httpx
 import math
 import logging
 import requests
@@ -76,21 +76,19 @@ class OSRMService:
             key = "distances" if mode == "distance" else "durations"
             return data[key][0]
 
-
+    
     async def get_table_distance_duration(
         self,
         origin: tuple[float, float],
         destinations: list[tuple[float, float]],
         mode: str,
-        batch_size: int = 50
+        batch_size: int = 50,
     ) -> list[dict]:
 
         if not destinations:
             return []
 
         results = []
-
-        # Keep your existing OSRM profile selection here.
         profile = "driving"
 
         async with httpx.AsyncClient(timeout=60.0) as client:
@@ -117,32 +115,38 @@ class OSRMService:
                         str(i)
                         for i in range(1, len(coordinates))
                     ),
-                    "annotations": "distance,duration"
+                    "annotations": "distance,duration",
                 }
 
-                response = await client.get(
-                    url,
-                    params=params
-                )
+                response = await client.get(url, params=params)
+
+                if response.status_code != 200:
+                    raise RuntimeError(
+                        f"OSRM HTTP Error ({response.status_code}): "
+                        f"{response.text}"
+                    )
 
                 data = response.json()
 
-                if response.status_code != 200:
-                    raise ValueError(
-                        f"OSRM error: {data.get('code')} - "
+                if data.get("code") != "Ok":
+                    raise RuntimeError(
+                        f"OSRM Error: {data.get('code')} - "
                         f"{data.get('message')}"
                     )
 
-                distances = data["distances"][0]
-                durations = data["durations"][0]
+                distances = data.get("distances", [[]])[0]
+                durations = data.get("durations", [[]])[0]
 
-                for distance, duration in zip(
-                    distances,
-                    durations
-                ):
+                if len(distances) != len(batch) or len(durations) != len(batch):
+                    raise RuntimeError(
+                        "OSRM returned an unexpected matrix size"
+                    )
+
+                for distance, duration in zip(distances, durations):
+
                     results.append({
                         "distance_m": distance,
-                        "duration_sec": duration
+                        "duration_sec": duration,
                     })
 
         return results
@@ -677,6 +681,7 @@ class OSRMService:
 
 
 Coordinate = Tuple[float, float]  # (longitude, latitude)
+
 class OSRMService_TravelMode:
     """
     OSRM routing service selected by travel mode.

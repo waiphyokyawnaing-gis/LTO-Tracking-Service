@@ -34,8 +34,6 @@ from .status_service import (
     analyze_remote_collection
 )
 from app.services.tracking_service.tracking_status import update_tracking_metrics
-from app.services.tracking_service.tracking_route import RouteRepository
-from app.services.tracking_service.tracking_route import RouteService
 
 TIMEZONE = ZoneInfo(settings.TIMEZONE)  # Use configured timezone
 
@@ -44,8 +42,6 @@ async def process_location_extraction(
     db: AsyncSession
 ) -> LocationExtractResponse:
 
-    service = RouteRepository(db)
-    route_service = RouteService(db)
 
     try:
         # ==================================================

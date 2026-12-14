@@ -1,9 +1,11 @@
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.suspicious_clients import LTOSuspiciousClient 
+from app.models.assign_contract import LtoAssignContract
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from app.config import settings
+
 
 TIMEZONE = ZoneInfo(settings.TIMEZONE)  # Use configured timezone
 
@@ -82,3 +84,4 @@ class SuspiciousClientService:
             await self.db.refresh(record)
 
         return records
+

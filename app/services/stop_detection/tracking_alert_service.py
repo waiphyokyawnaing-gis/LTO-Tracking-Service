@@ -44,7 +44,7 @@ class TrackingAlertService:
         all_current = await self.current_repo.get_all_current()
 
         for record in all_current:
-            offline_seconds = int((now_mmt - record.updatedAt).total_seconds())
+            offline_seconds = int((now_mmt - record.dtUpdated).total_seconds())
             level = self.calculate_alert_level(offline_seconds)
 
             open_alert = await self.alert_repo.get_open_alert(record.personTracked)
@@ -56,7 +56,7 @@ class TrackingAlertService:
                         personTracked=record.personTracked,
                         alertType=alert_type,
                         severity=severity,
-                        startTime=record.updatedAt,
+                        startTime=record.dtUpdated,
                         duration_sec=offline_seconds,
                         latitude=record.currentLatitude,
                         longitude=record.currentLongitude,

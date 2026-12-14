@@ -5,7 +5,6 @@ from app.schemas.field_visit import LocationExtractRequest, LocationExtractRespo
 from app.services.field_visit.location_service import process_location_extraction
 from app.database import get_db  
 from app.core.security import verify_api_key
-from app.models.api_key import ApiKey
 from datetime import date
 from app.schemas.field_visit import (
     GeotagPhotoLocationResponse,

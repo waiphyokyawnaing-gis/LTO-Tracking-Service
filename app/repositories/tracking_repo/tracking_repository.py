@@ -3,8 +3,11 @@ from datetime import datetime, time, timedelta, date
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import Date, select, desc, and_, func
 from app.models.tracking import TrackingHistory
+from app.models.tracking_route import CurrentRoute
 from app.repositories.route_repo.route_repo import RouteRepository
 from app.core.runtime_setting import RuntimeSettings
+from app.core.constants import TrackingRouteStatus
+
 
 
 runtime_settings = RuntimeSettings()
@@ -208,6 +211,7 @@ class TrackingRepository:
             result = await self.db.execute(stmt)
 
             return list(result.scalars().all())
+    
 
     async def get_histories_by_daily_route(
             self,
@@ -240,6 +244,77 @@ class TrackingRepository:
         result = await self.db.execute(stmt)
         
         return list(result.scalars().all())
-
-        
     
+
+    async def _get_route_point_counts(
+        self,
+        personTracked: int,
+        date: date,
+    ) -> List[CurrentRoute]:
+
+        start_datetime = datetime.combine(date, time.min)
+        end_datetime = start_datetime + timedelta(days=1)
+
+        stmt = (
+            select(CurrentRoute)
+            .where(
+                CurrentRoute.personTracked == personTracked,
+                CurrentRoute.startTime < end_datetime,
+                CurrentRoute.endTime >= start_datetime,
+                CurrentRoute.routeStatus == TrackingRouteStatus.CONTINUOUS.value,
+            )
+            .order_by(CurrentRoute.startTime.asc())
+        )
+
+        result = await self.db.execute(stmt)
+        return list(result.scalars().all())
+
+
+    async def point_count_check_for_route_update(
+        self,
+        personTracked: int,
+        date: date,
+    ) -> dict[int, list[TrackingHistory]]:
+
+        routes = await self._get_route_point_counts(
+            personTracked=personTracked,
+            date=date,
+        )
+
+        changed_routes: dict[int, list[TrackingHistory]] = {}
+
+        for route in routes:
+
+            count_stmt = (
+                select(func.count(TrackingHistory.trackingId))
+                .where(
+                    TrackingHistory.personTracked == personTracked,
+                    TrackingHistory.dtTracked >= route.startTime,
+                    TrackingHistory.dtTracked <= route.endTime,
+                )
+            )
+
+            actual_count = await self.db.scalar(count_stmt) or 0
+            saved_count = route.trackingPointCount or 0
+
+            if actual_count <= saved_count:
+                continue
+
+            history_stmt = (
+                select(TrackingHistory)
+                .where(
+                    TrackingHistory.personTracked == personTracked,
+                    TrackingHistory.dtTracked >= route.startTime,
+                    TrackingHistory.dtTracked <= route.endTime,
+                )
+                .order_by(
+                    TrackingHistory.dtTracked.asc(),
+                    TrackingHistory.trackingId.asc(),
+                )
+            )
+
+            result = await self.db.execute(history_stmt)
+
+            changed_routes[route.routeId] = list(result.scalars().all())
+
+        return changed_routes

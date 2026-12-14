@@ -1,271 +1,214 @@
+import logging
+import math
+import httpx
 from datetime import date, datetime, time, timedelta
-from math import atan2, cos, radians, sin, sqrt
 from typing import Any
 from zoneinfo import ZoneInfo
-
-import httpx
 from geoalchemy2 import Geography
 from sqlalchemy import cast, func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
-
 from app.config import settings
 from app.models.assign_contract import LtoAssignContract
-from app.models.field_visit import FieldVisit
-from app.models.route_plan import LtoPlanStop
 from app.models.suspicious_clients import LTOSuspiciousClient
-from app.schemas.suspicious_client import SuspiciousClientDetectRequest
+from app.repositories.suspicious_clients.suspicious_repository import (
+    SuspiciousRepository,
+)
+from app.schemas.suspicious_client import (
+    SuspiciousClientDetectRequest,
+)
+from app.services.suspicious_clients_service.osrm_service import (
+    OsrmService,
+)
+from app.services.suspicious_clients_service.score_model import (
+    SuspiciousScoreModel,
+)
+from app.utils.datetime import now_myanmar, get_myanmar_day_range
 
-TIMEZONE = ZoneInfo(settings.TIMEZONE)  # Use configured timezone   
+logger = logging.getLogger(__name__)
+
+TIMEZONE = ZoneInfo(settings.TIMEZONE)
 
 ALGORITHM_VERSION = "v1.0.0"
 
-# Buffer radius safety bounds (meters)
-MIN_BUFFER_RADIUS_M = 50.0
-MAX_BUFFER_RADIUS_M = 3000.0
-
 
 class SuspiciousClientDetectionService:
+
     def __init__(self, db: AsyncSession):
+
         self.db = db
 
+        self.score_model = SuspiciousScoreModel()
+
+        self.suspi_repo = SuspiciousRepository(db)
+
+        self.osrm = OsrmService()
+
     # =========================================================
-    # 1. TRAVEL MODE -> SPEED (m/s) & OSRM ENDPOINT
+    # 1. FEATURE GEOMETRY
     # =========================================================
-    def _resolve_travel_profile(self, raw_mode: str | None) -> tuple[str, float, str, str]:
-        """
-        Returns: (normalized_code, speed_m_per_sec, osrm_base_url, osrm_profile)
-        """
-        mode = (raw_mode or "WLK").strip().upper()
 
-        if mode in {"CAR", "DRV", "MOT", "MTR", "VEH"}:
-            return mode, 8.33, settings.OSRM_CAR_URL.rstrip("/"), "driving"   # ~30 km/h
-        if mode in {"BIC", "BIK", "CYC"}:
-            return mode, 4.17, settings.OSRM_BICYCLE_URL.rstrip("/"), "bike"  # ~15 km/h
-
-        # Default: Walking / Foot (WLK, FOT, etc.)
-        return mode, 1.39, settings.OSRM_FOOT_URL.rstrip("/"), "foot"        # ~5 km/h
-
-    async def _get_staff_travel_mode(
-        self,
-        person_id: int,
-        visit_date: date,
-        override_mode: str | None = None,
+    @staticmethod
+    def _normalize_feature_type(
+        feature_type: Any,
     ) -> str:
-        if override_mode:
-            return override_mode.strip().upper()
 
-        stmt = (
-            select(LtoPlanStop.travelMode)
-            .where(
-                LtoPlanStop.planBy == person_id,
-                LtoPlanStop.planDate == visit_date,
-                LtoPlanStop.travelMode.is_not(None),
+        if hasattr(feature_type, "value"):
+            feature_type = feature_type.value
+
+        return str(feature_type).strip().upper()
+
+    @staticmethod
+    def _build_wkt_geometry(
+        payload: SuspiciousClientDetectRequest,
+    ) -> str:
+
+        feature_type = (
+            SuspiciousClientDetectionService
+            ._normalize_feature_type(payload.feature_type)
+        )
+
+        if feature_type == "POINT":
+
+            if payload.latitude is None or payload.longitude is None:
+                raise ValueError(
+                    "POINT requires latitude and longitude"
+                )
+
+            if not -90 <= payload.latitude <= 90:
+                raise ValueError("Invalid latitude")
+
+            if not -180 <= payload.longitude <= 180:
+                raise ValueError("Invalid longitude")
+
+            return (
+                f"POINT("
+                f"{float(payload.longitude)} "
+                f"{float(payload.latitude)}"
+                f")"
             )
-            .order_by(LtoPlanStop.sequenceNo.asc())
-            .limit(1)
+
+        if feature_type == "LINESTRING":
+
+            coordinates = payload.coordinates or []
+
+            if len(coordinates) < 2:
+                raise ValueError(
+                    "LINESTRING requires at least two coordinates"
+                )
+
+            points = []
+
+            for coord in coordinates:
+
+                if len(coord) < 2:
+                    raise ValueError(
+                        "Invalid LINESTRING coordinate"
+                    )
+
+                lon = float(coord[0])
+                lat = float(coord[1])
+
+                if not -180 <= lon <= 180:
+                    raise ValueError("Invalid longitude")
+
+                if not -90 <= lat <= 90:
+                    raise ValueError("Invalid latitude")
+
+                points.append(f"{lon} {lat}")
+
+            return (
+                f"LINESTRING("
+                f"{', '.join(points)}"
+                f")"
+            )
+
+        raise ValueError(
+            f"Unsupported feature type: {feature_type}"
         )
-        result = await self.db.execute(stmt)
-        mode = result.scalar_one_or_none()
-        return (mode or "WLK").strip().upper()
 
     # =========================================================
-    # 2. BUILD WKT GEOMETRY & BUFFER RADIUS
+    # 2. TRAVEL MODE
     # =========================================================
-    @staticmethod
-    def _build_wkt_geometry(payload: SuspiciousClientDetectRequest) -> str:
-        if payload.feature_type == "POINT":
-            return f"POINT({payload.longitude} {payload.latitude})"
-
-        coords_text = ", ".join(
-            f"{float(coord[0])} {float(coord[1])}"
-            for coord in (payload.coordinates or [])
-        )
-        return f"LINESTRING({coords_text})"
-
-    @staticmethod
-    def _parse_point_wkt(point_wkt: str) -> tuple[float, float]:
-        # Parses "POINT(lon lat)" -> (lon, lat)
-        inner = point_wkt.replace("POINT(", "").replace(")", "").strip()
-        lon_str, lat_str = inner.split()
-        return float(lon_str), float(lat_str)
-
-    @staticmethod
-    def _haversine_meters(
-        lon1: float, lat1: float, lon2: float, lat2: float
-    ) -> float:
-        r = 6371000.0
-        dlat = radians(lat2 - lat1)
-        dlon = radians(lon2 - lon1)
-        a = (
-            sin(dlat / 2) ** 2
-            + cos(radians(lat1)) * cos(radians(lat2)) * sin(dlon / 2) ** 2
-        )
-        return r * 2 * atan2(sqrt(a), sqrt(1 - a))
-
-    # =========================================================
-    # 3. OSRM ROAD DISTANCE & DURATION
-    # =========================================================
-    async def _get_osrm_distance_duration(
-        self,
-        origin_lon: float,
-        origin_lat: float,
-        dest_lon: float,
-        dest_lat: float,
-        osrm_base_url: str,
-        osrm_profile: str,
-        fallback_speed_mps: float,
-    ) -> tuple[float, float]:
-        url = (
-            f"{osrm_base_url}/route/v1/{osrm_profile}/"
-            f"{origin_lon},{origin_lat};{dest_lon},{dest_lat}"
-        )
-        params = {"overview": "false", "steps": "false"}
-
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(url, params=params)
-                resp.raise_for_status()
-                data = resp.json()
-
-            if data.get("code") == "Ok" and data.get("routes"):
-                route = data["routes"][0]
-                return float(route["distance"]), float(route["duration"])
-        except Exception:
-            pass
-
-        # Fallback to Haversine estimate if OSRM has no road segment
-        straight_m = self._haversine_meters(origin_lon, origin_lat, dest_lon, dest_lat)
-        est_duration_sec = straight_m / max(fallback_speed_mps, 0.5)
-        return straight_m, est_duration_sec
-
-    # =========================================================
-    # 4. SCORING FUNCTIONS (MATCHING SCORING TABLE)
-    # =========================================================
-    @staticmethod
-    def _score_osrm_travel_time(duration_sec: float) -> float:
-        """
-        Spatial Evidence (25 pts):
-        <= 1 min: 25 | >1-2 min: 18 | >2-3 min: 10 | >3-5 min: 5 | >5 min: 0
-        """
-        if duration_sec <= 60:
-            return 25.0
-        if duration_sec <= 120:
-            return 18.0
-        if duration_sec <= 180:
-            return 10.0
-        if duration_sec <= 300:
-            return 5.0
-        return 0.0
-
-    @staticmethod
-    def _score_distance_from_feature(distance_m: float) -> float:
-        """
-        Spatial Evidence (15 pts):
-        <= 20 m: 15 | >20-50 m: 10 | >50-100 m: 5 | >100 m: 0
-        """
-        if distance_m <= 20:
-            return 15.0
-        if distance_m <= 50:
-            return 10.0
-        if distance_m <= 100:
-            return 5.0
-        return 0.0
-
-    @staticmethod
-    def _score_delay_duration(delay_sec: float) -> float:
-        """
-        Behavioral Evidence (10 pts):
-        > 10 min: 10 | 5-10 min: 7 | 2-5 min: 4 | < 2 min: 0
-        """
-        if delay_sec > 600:
-            return 10.0
-        if delay_sec >= 300:
-            return 7.0
-        if delay_sec >= 120:
-            return 4.0
-        return 0.0
-
-    @staticmethod
-    def _score_priority(priority: int | None) -> int:
-        """
-        Business Evidence (8 pts):
-        1 -> 8 | 2 -> 6 | 3 -> 4 | 4 -> 2 | 5 -> 0
-        """
-        mapping = {1: 8, 2: 6, 3: 4, 4: 2, 5: 0}
-        return mapping.get(priority or 5, 0)
-
-    @staticmethod
-    def _score_payment_due(due_date: datetime | None, visit_date: date) -> tuple[int, str]:
-        """
-        Business Evidence (7 pts):
-        Overdue: 7 | Due Today: 5 | Due within 3 days: 3 | Not Due: 0
-        """
-        if due_date is None:
-            return 0, "NOT_DUE"
-
-        due_day = due_date.date()
-        days_diff = (due_day - visit_date).days
-
-        if days_diff < 0:
-            return 7, "OVERDUE"
-        if days_diff == 0:
-            return 5, "DUE_TODAY"
-        if days_diff <= 3:
-            return 3, "DUE_WITHIN_3_DAYS"
-        return 0, "NOT_DUE"
-
-    @staticmethod
-    def _score_visit_history(past_visit_count: int) -> tuple[int, str]:
-        """
-        Business Evidence (5 pts):
-        Frequently collected (>=3): 5 | Occasionally collected (1-2): 2 | Rarely (0): 0
-        """
-        if past_visit_count >= 3:
-            return 5, "FREQUENTLY_COLLECTED"
-        if past_visit_count >= 1:
-            return 2, "OCCASIONALLY_COLLECTED"
-        return 0, "RARELY_COLLECTED"
-
-    @staticmethod
-    def _classify_suspicion_level(total_score: float) -> str:
-        # Max total score = 90 (40 Spatial + 30 Behavioral + 20 Business)
-        if total_score >= 70:
-            return "CRITICAL"
-        if total_score >= 50:
-            return "HIGH"
-        if total_score >= 30:
-            return "MEDIUM"
-        return "LOW"
-
-    # =========================================================
-    # 5. MAIN DETECTION + SCORING + UPSERT PIPELINE
-    # =========================================================
-    async def detect_and_save(
+    async def _resolve_staff_travel_mode(
         self,
         payload: SuspiciousClientDetectRequest,
-    ) -> dict[str, Any]:
-        person_id = payload.personId
-        visit_date = payload.visitDate
+    ) -> str:
 
-        start_dt = datetime.combine(visit_date, time.min)
-        end_dt = start_dt + timedelta(days=1)
-
-        # Step 1: Resolve staff travel mode & buffer distance
-        raw_mode = await self._get_staff_travel_mode(
-            person_id=person_id,
-            visit_date=visit_date,
-            override_mode=payload.travelMode,
-        )
-        travel_mode, speed_mps, osrm_base_url, osrm_profile = (
-            self._resolve_travel_profile(raw_mode)
+        raw_mode = getattr(
+            payload,
+            "travelMode",
+            None,
         )
 
-        raw_buffer_m = speed_mps * payload.delay_time
-        buffer_radius_m = min(max(raw_buffer_m, MIN_BUFFER_RADIUS_M), MAX_BUFFER_RADIUS_M)
+        if raw_mode is None:
 
-        # Step 2: Build PostGIS Buffer Polygon & query AssignContract inside buffer
-        wkt_geom = self._build_wkt_geometry(payload)
-        ref_geom = func.ST_GeomFromText(wkt_geom, 4326)
+            raw_mode = await self.suspi_repo._get_staff_travel_mode(
+                planBy=payload.personId,
+                planDate=payload.visitDate,
+            )
+
+        if hasattr(raw_mode, "value"):
+            raw_mode = raw_mode.value
+
+        if not raw_mode:
+            raw_mode = "FOT"
+
+        return str(raw_mode).strip().upper()
+
+    # =========================================================
+    # 3. BUFFER CALCULATION
+    # =========================================================
+    @staticmethod
+    def _calculate_buffer_radius(
+        speed_mps: float,
+        delay_time_sec: float,
+    ) -> float:
+
+        if speed_mps <= 0:
+            raise ValueError(
+                "Travel speed must be greater than zero"
+            )
+
+        if delay_time_sec < 0:
+            raise ValueError(
+                "Delay time cannot be negative"
+            )
+
+        raw_buffer = speed_mps * delay_time_sec
+
+        return min(
+            max(
+                raw_buffer,
+                settings.MIN_BUFFER_RADIUS_M,
+            ),
+            settings.MAX_BUFFER_RADIUS_M,
+        )
+
+    # =========================================================
+    # 4. POINT BUFFER QUERY
+    # =========================================================
+    async def _query_contracts_in_point_buffer(
+        self,
+        person_id: int,
+        longitude: float,
+        latitude: float,
+        buffer_radius_m: float,
+    ) -> list[Any]:
+
+        if buffer_radius_m <= 0:
+            raise ValueError(
+                "Buffer radius must be greater than zero"
+            )
+
+        ref_geom = func.ST_SetSRID(
+            func.ST_MakePoint(
+                longitude,
+                latitude,
+            ),
+            4326,
+        )
+
         client_point = func.ST_SetSRID(
             func.ST_MakePoint(
                 LtoAssignContract.homeLongitude,
@@ -273,186 +216,450 @@ class SuspiciousClientDetectionService:
             ),
             4326,
         )
-        buffer_polygon = func.ST_Buffer(cast(ref_geom, Geography), buffer_radius_m)
 
-        contracts_stmt = select(
-            LtoAssignContract,
-            func.ST_Distance(cast(client_point, Geography), cast(ref_geom, Geography)).label(
-                "nearest_distance_m"
-            ),
-            func.ST_AsText(func.ST_ClosestPoint(ref_geom, client_point)).label(
-                "nearest_point_wkt"
-            ),
-        ).where(
-            LtoAssignContract.assignedTo == person_id,
-            LtoAssignContract.caseId.is_not(None),
-            LtoAssignContract.homeLatitude.is_not(None),
-            LtoAssignContract.homeLongitude.is_not(None),
-            func.ST_Intersects(cast(client_point, Geography), buffer_polygon),
+        distance_expr = func.ST_Distance(
+            cast(client_point, Geography),
+            cast(ref_geom, Geography),
         )
 
-        contracts_result = await self.db.execute(contracts_stmt)
-        buffer_rows = contracts_result.all()
-
-        # Deduplicate contracts by caseId (keep closest if duplicate contract rows exist)
-        contracts_by_case: dict[int, tuple[LtoAssignContract, float, str]] = {}
-        for contract, dist_m, nearest_wkt in buffer_rows:
-            cid = int(contract.caseId)
-            dist_val = float(dist_m or 0.0)
-            if cid not in contracts_by_case or dist_val < contracts_by_case[cid][1]:
-                contracts_by_case[cid] = (contract, dist_val, nearest_wkt)
-
-        contracts_in_buffer_count = len(contracts_by_case)
-
-        # Step 3: Find caseIds already submitted in FieldVisit on visitDate & exclude them
-        submitted_stmt = (
-            select(FieldVisit.caseId)
-            .where(
-                FieldVisit.submitBy == person_id,
-                FieldVisit.createdAt >= start_dt,
-                FieldVisit.createdAt < end_dt,
+        stmt = (
+            select(
+                LtoAssignContract,
+                distance_expr.label(
+                    "nearest_distance_m"
+                ),
+                func.ST_X(ref_geom).label(
+                    "nearest_lon"
+                ),
+                func.ST_Y(ref_geom).label(
+                    "nearest_lat"
+                ),
             )
-            .distinct()
-        )
-        submitted_result = await self.db.execute(submitted_stmt)
-        submitted_case_ids = {int(cid) for cid in submitted_result.scalars().all() if cid is not None}
-
-        candidate_cases = {
-            cid: data
-            for cid, data in contracts_by_case.items()
-            if cid not in submitted_case_ids
-        }
-
-        if not candidate_cases:
-            return {
-                "status": "completed",
-                "personId": person_id,
-                "visitDate": visit_date,
-                "feature_id": payload.feature_id,
-                "feature_type": payload.feature_type,
-                "travelMode": travel_mode,
-                "delay_time_sec": payload.delay_time,
-                "buffer_radius_m": round(buffer_radius_m, 2),
-                "contractsInBufferCount": contracts_in_buffer_count,
-                "candidateCount": 0,
-                "createdCount": 0,
-                "updatedCount": 0,
-                "suspiciousClients": [],
-            }
-
-        # Step 4: Load Planned Stops & Sequence for Behavioral Evidence
-        plan_stops_stmt = (
-            select(LtoPlanStop)
             .where(
-                LtoPlanStop.planBy == person_id,
-                LtoPlanStop.planDate == visit_date,
-                LtoPlanStop.caseId.is_not(None),
-            )
-            .order_by(LtoPlanStop.sequenceNo.asc())
-        )
-        plan_stops_result = await self.db.execute(plan_stops_stmt)
-        plan_stops = list(plan_stops_result.scalars().all())
+                LtoAssignContract.assignedTo == person_id,
+                LtoAssignContract.caseId.is_not(None),
+                LtoAssignContract.homeLatitude.is_not(None),
+                LtoAssignContract.homeLongitude.is_not(None),
 
-        planned_seq_by_case: dict[int, int] = {}
-        required_time_by_case: dict[int, float] = {}
-        for stop in plan_stops:
-            try:
-                stop_case_id = int(str(stop.caseId).strip())
-                planned_seq_by_case[stop_case_id] = stop.sequenceNo
-                required_time_by_case[stop_case_id] = float(stop.visitDuration_sec or 0)
-            except (TypeError, ValueError):
+                func.ST_DWithin(
+                    cast(client_point, Geography),
+                    cast(ref_geom, Geography),
+                    buffer_radius_m,
+                ),
+
+                LtoAssignContract.homeLatitude.between(
+                    -90, 90
+                ),
+
+                LtoAssignContract.homeLongitude.between(
+                    -180, 180
+                ),
+            )
+            .order_by(distance_expr.asc())
+        )
+
+        result = await self.db.execute(stmt)
+
+        return list(result.all())
+
+    # =========================================================
+    # 5. LINESTRING BUFFER QUERY
+    # =========================================================
+    async def _query_contracts_in_linestring_buffer(
+        self,
+        person_id: int,
+        wkt_geom: str,
+        buffer_radius_m: float,
+    ) -> list[Any]:
+
+        if buffer_radius_m <= 0:
+            raise ValueError(
+                "Buffer radius must be greater than zero"
+            )
+
+        ref_geom = func.ST_SetSRID(
+            func.ST_GeomFromText(wkt_geom),
+            4326,
+        )
+
+        client_point = func.ST_SetSRID(
+            func.ST_MakePoint(
+                LtoAssignContract.homeLongitude,
+                LtoAssignContract.homeLatitude,
+            ),
+            4326,
+        )
+
+        # Actual distance in meters
+        distance_expr = func.ST_Distance(
+            cast(client_point, Geography),
+            cast(ref_geom, Geography),
+        )
+
+        # Closest point on the route.
+        # Geometry calculation is used for closest-point location.
+        # Geography distance is used for accurate meter measurement.
+        closest_point = func.ST_ClosestPoint(
+            ref_geom,
+            client_point,
+        )
+
+        nearest_lon = func.ST_X(
+            closest_point
+        )
+
+        nearest_lat = func.ST_Y(
+            closest_point
+        )
+
+        stmt = (
+            select(
+                LtoAssignContract,
+
+                distance_expr.label(
+                    "nearest_distance_m"
+                ),
+
+                nearest_lon.label(
+                    "nearest_lon"
+                ),
+
+                nearest_lat.label(
+                    "nearest_lat"
+                ),
+            )
+            .where(
+                LtoAssignContract.assignedTo == person_id,
+                LtoAssignContract.caseId.is_not(None),
+                LtoAssignContract.homeLatitude.is_not(None),
+                LtoAssignContract.homeLongitude.is_not(None),
+
+                LtoAssignContract.homeLatitude.between(
+                    -90, 90
+                ),
+
+                LtoAssignContract.homeLongitude.between(
+                    -180, 180
+                ),
+
+                func.ST_DWithin(
+                    cast(client_point, Geography),
+                    cast(ref_geom, Geography),
+                    buffer_radius_m,
+                ),
+            )
+            .order_by(distance_expr.asc())
+        )
+
+        result = await self.db.execute(stmt)
+
+        return list(result.all())
+
+    # =========================================================
+    # 6. NORMALIZE AND DEDUPLICATE CANDIDATES
+    # =========================================================
+
+    @staticmethod
+    def _deduplicate_candidates(
+        buffer_rows: list[Any],
+    ) -> dict[int, tuple]:
+
+        contracts_by_case = {}
+
+        for row in buffer_rows:
+
+            contract = row[0]
+            dist_m = row[1]
+            nearest_lon = row[2]
+            nearest_lat = row[3]
+
+            if contract.caseId is None:
                 continue
 
-        collected_sequences = [
-            planned_seq_by_case[cid]
-            for cid in submitted_case_ids
-            if cid in planned_seq_by_case
-        ]
-        min_collected_seq = min(collected_sequences) if collected_sequences else None
-        max_collected_seq = max(collected_sequences) if collected_sequences else None
+            if dist_m is None:
+                continue
 
-        # Step 5: Load Historical FieldVisits (before visitDate) for Visit History Score
-        candidate_ids_list = list(candidate_cases.keys())
-        history_stmt = (
-            select(FieldVisit.caseId, func.count(FieldVisit.id))
-            .where(
-                FieldVisit.caseId.in_(candidate_ids_list),
-                FieldVisit.createdAt < start_dt,
+            distance = float(dist_m)
+
+            if not math.isfinite(distance):
+                continue
+
+            if nearest_lon is None or nearest_lat is None:
+                continue
+
+            nearest_lon = float(nearest_lon)
+            nearest_lat = float(nearest_lat)
+
+            if not math.isfinite(nearest_lon) or not math.isfinite(nearest_lat):
+                continue
+
+            case_id = int(contract.caseId)
+
+            candidate = (
+                contract,
+                distance,
+                nearest_lon,
+                nearest_lat,
             )
-            .group_by(FieldVisit.caseId)
+
+            existing = contracts_by_case.get(case_id)
+
+            if (
+                existing is None
+                or distance < existing[1]
+            ):
+                contracts_by_case[case_id] = candidate
+
+        return contracts_by_case
+
+    # =========================================================
+    # 7. LOAD PLANNED STOP EVIDENCE
+    # =========================================================
+
+    async def _load_planned_stop_evidence(
+        self,
+        person_id: int,
+        visit_date: date,
+    ) -> tuple[dict[int, int], dict[int, float]]:
+
+        plan_stops = await self.suspi_repo.get_planned_stops(
+            person_id=person_id,
+            visit_date=visit_date,
         )
-        history_result = await self.db.execute(history_stmt)
-        history_count_by_case = {
-            int(cid): int(cnt) for cid, cnt in history_result.all() if cid is not None
+
+        planned_seq_by_case = {}
+        required_time_by_case = {}
+
+        for stop in plan_stops:
+
+            try:
+
+                case_id = int(stop.caseId)
+
+                sequence = int(stop.sequenceNo)
+
+                required_time = float(
+                    stop.visitDuration_sec or 0
+                )
+
+                planned_seq_by_case[case_id] = sequence
+
+                required_time_by_case[case_id] = required_time
+
+            except (TypeError, ValueError):
+                logger.warning(
+                    "Invalid planned stop data: planStopId=%s",
+                    getattr(stop, "planStopId", None),
+                )
+
+        return (
+            planned_seq_by_case,
+            required_time_by_case,
+        )
+
+    # =========================================================
+    # 8. LOAD EXISTING SUSPICIOUS RECORDS
+    # =========================================================
+
+    async def _load_existing_records(
+        self,
+        person_id: int,
+        visit_date: date,
+        case_ids: list[int],
+    ) -> dict[int, LTOSuspiciousClient]:
+
+        if not case_ids:
+            return {}
+
+        raw_existing = (
+            await self.suspi_repo.get_existing_suspicious_records(
+                person_id=person_id,
+                visit_date=visit_date,
+                case_ids=case_ids,
+            )
+        )
+
+        if raw_existing is None:
+            return {}
+
+        if isinstance(raw_existing, dict):
+
+            return {
+                int(case_id): record
+                for case_id, record in raw_existing.items()
+            }
+
+        if isinstance(raw_existing, list):
+
+            return {
+                int(record.caseId): record
+                for record in raw_existing
+            }
+
+        return {
+            int(raw_existing.caseId): raw_existing
         }
 
-        # Step 6: Evaluate OSRM, Calculate Scores, and Upsert LTOSuspiciousClient
-        now = datetime.now(TIMEZONE).replace(tzinfo=None)
-        created_count = 0
-        updated_count = 0
-        saved_records: list[LTOSuspiciousClient] = []
+    # =========================================================
+    # 9. ROUTE SEQUENCE EVIDENCE
+    # =========================================================
 
-        for case_id, (contract, nearest_distance_m, nearest_point_wkt) in candidate_cases.items():
-            origin_lon, origin_lat = self._parse_point_wkt(nearest_point_wkt)
-            dest_lon = float(contract.homeLongitude)
-            dest_lat = float(contract.homeLatitude)
+    @staticmethod
+    def _calculate_route_sequence_evidence(
+        submitted_case_ids: set[int],
+        planned_seq_by_case: dict[int, int],
+    ) -> tuple[int | None, int | None]:
 
-            osrm_distance_m, osrm_duration_sec = await self._get_osrm_distance_duration(
-                origin_lon=origin_lon,
-                origin_lat=origin_lat,
-                dest_lon=dest_lon,
-                dest_lat=dest_lat,
-                osrm_base_url=osrm_base_url,
-                osrm_profile=osrm_profile,
-                fallback_speed_mps=speed_mps,
+        collected_sequences = [
+            planned_seq_by_case[case_id]
+            for case_id in submitted_case_ids
+            if case_id in planned_seq_by_case
+        ]
+
+        if not collected_sequences:
+            return None, None
+
+        return (
+            min(collected_sequences),
+            max(collected_sequences),
+        )
+    # =========================================================
+    # 10. BUILD SCORE AND REASON
+    # =========================================================
+
+    def _calculate_suspicion_scores(
+        self,
+        contract: LtoAssignContract,
+        case_id: int,
+        nearest_distance_m: float,
+        osrm_duration_sec: float,
+        delay_time_sec: float,
+        visit_date: date,
+        planned_seq_by_case: dict[int, int],
+        required_time_by_case: dict[int, float],
+        min_collected_seq: int | None,
+        max_collected_seq: int | None,
+        history_count_by_case: dict[int, int],
+    ) -> dict[str, Any]:
+
+        # Spatial evidence (40)
+        osrm_time_score = (
+            self.score_model._score_osrm_travel_time(
+                osrm_duration_sec
+            )
+        )
+
+        nearest_dist_score = (
+            self.score_model._score_distance_from_feature(
+                nearest_distance_m
+            )
+        )
+
+        spatial_total = (
+            osrm_time_score + nearest_dist_score
+        )
+
+        # Behavioral evidence (30)
+        delay_score = (
+            self.score_model._score_delay_duration(
+                delay_time_sec
+            )
+        )
+
+        was_planned = case_id in planned_seq_by_case
+
+        planned_route_score = (
+            8.0 if was_planned else 0.0
+        )
+
+        in_between_sequence = False
+
+        if (
+            was_planned
+            and min_collected_seq is not None
+            and max_collected_seq is not None
+        ):
+
+            client_seq = planned_seq_by_case[case_id]
+
+            in_between_sequence = (
+                min_collected_seq
+                < client_seq
+                < max_collected_seq
             )
 
-            # --- Spatial Evidence (40) ---
-            osrm_time_score = self._score_osrm_travel_time(osrm_duration_sec)
-            nearest_dist_score = self._score_distance_from_feature(nearest_distance_m)
-            spatial_total = osrm_time_score + nearest_dist_score
+        route_sequence_score = (
+            12.0 if in_between_sequence else 0.0
+        )
 
-            # --- Behavioral Evidence (30) ---
-            delay_score = self._score_delay_duration(payload.delay_time)
+        behavioral_total = (
+            delay_score
+            + planned_route_score
+            + route_sequence_score
+        )
 
-            was_planned = case_id in planned_seq_by_case
-            planned_route_score = 8.0 if was_planned else 0.0
-
-            in_between_sequence = False
-            if (
-                was_planned
-                and min_collected_seq is not None
-                and max_collected_seq is not None
-            ):
-                client_seq = planned_seq_by_case[case_id]
-                in_between_sequence = min_collected_seq < client_seq < max_collected_seq
-
-            route_sequence_score = 12.0 if in_between_sequence else 0.0
-            behavioral_total = delay_score + planned_route_score + route_sequence_score
-
-            # --- Business Evidence (20) ---
-            priority_score = self._score_priority(contract.businessPriority)
-            payment_due_score, due_label = self._score_payment_due(
-                contract.dueDate, visit_date
+        # Business evidence (20)
+        priority_score = (
+            self.score_model._score_priority(
+                contract.businessPriority
             )
-            past_visits = history_count_by_case.get(case_id, 0)
-            visit_history_score, history_label = self._score_visit_history(past_visits)
-            business_total = priority_score + payment_due_score + visit_history_score
+        )
 
-            # --- Total Score & Classification ---
-            total_score = round(spatial_total + behavioral_total + business_total, 2)
-            suspicion_level = self._classify_suspicion_level(total_score)
-            is_on_route = was_planned or (nearest_distance_m <= 100.0)
+        payment_due_score, due_label = (
+            self.score_model._score_payment_due(
+                contract.dueDate,
+                visit_date,
+            )
+        )
 
-            reason_payload = {
-                "featureType": payload.feature_type,
-                "featureId": payload.feature_id,
-                "travelMode": travel_mode,
-                "bufferRadiusM": round(buffer_radius_m, 2),
-                "osrmDistanceM": round(osrm_distance_m, 2),
-                "osrmDurationSec": round(osrm_duration_sec, 2),
-                "nearestDistanceM": round(nearest_distance_m, 2),
-                "delayTimeSec": payload.delay_time,
+        past_visits = history_count_by_case.get(
+            case_id,
+            0,
+        )
+
+        visit_history_score, history_label = (
+            self.score_model._score_visit_history(
+                past_visits
+            )
+        )
+
+        business_total = (
+            priority_score
+            + payment_due_score
+            + visit_history_score
+        )
+
+        # Total
+        total_score = round(
+            spatial_total
+            + behavioral_total
+            + business_total,
+            2,
+        )
+
+        suspicion_level = (
+            self.score_model._classify_suspicion_level(
+                total_score
+            )
+        )
+
+        # Keep actual route proximity separate from planned status
+        is_on_route = nearest_distance_m <= 100.0
+
+        return {
+            "total_score": total_score,
+            "suspicion_level": suspicion_level,
+            "is_on_route": is_on_route,
+            "was_planned": was_planned,
+            "nearest_dist_score": nearest_dist_score,
+            "osrm_time_score": osrm_time_score,
+            "payment_due_score": payment_due_score,
+            "visit_history_score": visit_history_score,
+            "priority_score": priority_score,
+            "required_visit_time": required_time_by_case.get(
+                case_id
+            ),
+            "reason": {
                 "scores": {
                     "spatialTotal": spatial_total,
                     "osrmTravelTimeScore": osrm_time_score,
@@ -470,89 +677,599 @@ class SuspiciousClientDetectionService:
                     "visitHistoryStatus": history_label,
                     "pastVisitCount": past_visits,
                 },
+            },
+        }
+
+    # =========================================================
+    # 11. UPDATE EXISTING RECORD
+    # =========================================================
+
+    @staticmethod
+    def _update_suspicious_record(
+        record: LTOSuspiciousClient,
+        contract: LtoAssignContract,
+        payload: SuspiciousClientDetectRequest,
+        nearest_distance_m: float,
+        scores: dict[str, Any],
+        reason: dict,
+        now: datetime,
+    ) -> None:
+
+        record.homeLatitude = contract.homeLatitude
+        record.homeLongitude = contract.homeLongitude
+
+        record.SourceType = SuspiciousClientDetectionService._normalize_feature_type(
+            payload.feature_type
+        )
+        record.SourceId = payload.feature_id
+
+        record.spentTimeSec = payload.delay_time
+
+        record.distanceToCaseLocation = round(
+            nearest_distance_m,
+            2,
+        )
+
+        record.requiredVisitTimeSec = scores[
+            "required_visit_time"
+        ]
+
+        record.isOnRoute = scores["is_on_route"]
+        record.wasPlanned = scores["was_planned"]
+
+        record.distanceScore = scores[
+            "nearest_dist_score"
+        ]
+
+        record.durationScore = scores[
+            "osrm_time_score"
+        ]
+
+        record.paymentDueScore = scores[
+            "payment_due_score"
+        ]
+
+        record.visitHistoryScore = scores[
+            "visit_history_score"
+        ]
+
+        record.priorityScore = scores[
+            "priority_score"
+        ]
+
+        record.suspicion_score = scores[
+            "total_score"
+        ]
+
+        record.suspicion_level = scores[
+            "suspicion_level"
+        ]
+
+        record.suspicionReason = reason
+
+        record.algorithmVersion = ALGORITHM_VERSION
+
+        record.updated_at = now
+
+    # =========================================================
+    # 12. CREATE NEW RECORD
+    # =========================================================
+
+    @staticmethod
+    def _create_suspicious_record(
+        person_id: int,
+        visit_date: date,
+        case_id: int,
+        contract: LtoAssignContract,
+        payload: SuspiciousClientDetectRequest,
+        nearest_distance_m: float,
+        scores: dict[str, Any],
+        reason: dict,
+        now: datetime,
+    ) -> LTOSuspiciousClient:
+
+        return LTOSuspiciousClient(
+            personId=person_id,
+            visitDate=visit_date,
+            caseId=case_id,
+
+            homeLatitude=contract.homeLatitude,
+            homeLongitude=contract.homeLongitude,
+
+            SourceType=SuspiciousClientDetectionService._normalize_feature_type(
+                payload.feature_type
+            ),
+            SourceId=payload.feature_id,
+
+            spentTimeSec=payload.delay_time,
+
+            distanceToCaseLocation=round(
+                nearest_distance_m,
+                2,
+            ),
+
+            requiredVisitTimeSec=scores[
+                "required_visit_time"
+            ],
+
+            isOnRoute=scores["is_on_route"],
+            wasPlanned=scores["was_planned"],
+
+            distanceScore=scores[
+                "nearest_dist_score"
+            ],
+
+            durationScore=scores[
+                "osrm_time_score"
+            ],
+
+            paymentDueScore=scores[
+                "payment_due_score"
+            ],
+
+            visitHistoryScore=scores[
+                "visit_history_score"
+            ],
+
+            priorityScore=scores[
+                "priority_score"
+            ],
+
+            suspicion_score=scores[
+                "total_score"
+            ],
+
+            suspicion_level=scores[
+                "suspicion_level"
+            ],
+
+            suspicionReason=reason,
+
+            algorithmVersion=ALGORITHM_VERSION,
+
+            reviewStatus="PENDING",
+
+            created_at=now,
+            updated_at=now,
+        )
+
+    # =========================================================
+    # 13. MAIN DETECTION PIPELINE
+    # =========================================================
+
+    async def detect_and_save(
+        self,
+        payload: SuspiciousClientDetectRequest,
+        auto_commit: bool = True,
+    ) -> dict[str, Any]:
+
+        person_id = payload.personId
+        visit_date = payload.visitDate
+
+        feature_type = self._normalize_feature_type(
+            payload.feature_type
+        )
+
+        start_dt, end_dt = get_myanmar_day_range(
+            visit_date
+        )
+
+        try:
+
+            # -------------------------------------------------
+            # STEP 1: Resolve travel mode
+            # -------------------------------------------------
+
+            raw_mode = await self._resolve_staff_travel_mode(
+                payload
+            )
+
+            (
+                travel_mode,
+                speed_mps,
+                osrm_base_url,
+                osrm_profile,
+            ) = self.osrm._resolve_travel_profile(
+                raw_mode
+            )
+
+            buffer_radius_m = self._calculate_buffer_radius(
+                speed_mps=speed_mps,
+                delay_time_sec=payload.delay_time,
+            )
+
+            # -------------------------------------------------
+            # STEP 2: Build feature geometry
+            # -------------------------------------------------
+
+            wkt_geom = self._build_wkt_geometry(
+                payload
+            )
+
+            # -------------------------------------------------
+            # STEP 3: Query spatial candidates
+            # -------------------------------------------------
+
+            if feature_type == "POINT":
+
+                buffer_rows = (
+                    await self._query_contracts_in_point_buffer(
+                        person_id=person_id,
+                        longitude=payload.longitude,
+                        latitude=payload.latitude,
+                        buffer_radius_m=buffer_radius_m,
+                    )
+                )
+
+            elif feature_type == "LINESTRING":
+
+                buffer_rows = (
+                    await self._query_contracts_in_linestring_buffer(
+                        person_id=person_id,
+                        wkt_geom=wkt_geom,
+                        buffer_radius_m=buffer_radius_m,
+                    )
+                )
+
+            else:
+
+                raise ValueError(
+                    f"Unsupported feature type: {feature_type}"
+                )
+
+            # -------------------------------------------------
+            # STEP 4: Deduplicate candidates
+            # -------------------------------------------------
+
+            contracts_by_case = (
+                self._deduplicate_candidates(
+                    buffer_rows
+                )
+            )
+
+            contracts_in_buffer_count = len(
+                contracts_by_case
+            )
+
+            # -------------------------------------------------
+            # STEP 5: Exclude submitted visits
+            # -------------------------------------------------
+
+            raw_submitted_ids = (
+                await self.suspi_repo.get_submitted_case_ids(
+                    person_id=person_id,
+                    start_dt=start_dt,
+                    end_dt=end_dt,
+                )
+            )
+
+            submitted_case_ids = {
+                int(case_id)
+                for case_id in (raw_submitted_ids or [])
+                if case_id is not None
             }
 
-            # Step 7: Upsert check by (personId, visitDate, caseId)
-            existing_stmt = select(LTOSuspiciousClient).where(
-                LTOSuspiciousClient.personId == person_id,
-                LTOSuspiciousClient.visitDate == visit_date,
-                LTOSuspiciousClient.caseId == case_id,
+            candidate_cases = {
+                case_id: data
+                for case_id, data in contracts_by_case.items()
+                if case_id not in submitted_case_ids
+            }
+
+            if not candidate_cases:
+
+                return {
+                    "status": "completed",
+                    "personId": person_id,
+                    "visitDate": visit_date,
+                    "feature_id": payload.feature_id,
+                    "feature_type": feature_type,
+                    "travelMode": travel_mode,
+                    "delay_time_sec": payload.delay_time,
+                    "buffer_radius_m": round(
+                        buffer_radius_m,
+                        2,
+                    ),
+                    "contractsInBufferCount": (
+                        contracts_in_buffer_count
+                    ),
+                    "candidateCount": 0,
+                    "createdCount": 0,
+                    "updatedCount": 0,
+                    "suspiciousClients": [],
+                }
+
+            # -------------------------------------------------
+            # STEP 6: Load planned stop evidence
+            # -------------------------------------------------
+
+            (
+                planned_seq_by_case,
+                required_time_by_case,
+            ) = await self._load_planned_stop_evidence(
+                person_id=person_id,
+                visit_date=visit_date,
             )
-            existing_result = await self.db.execute(existing_stmt)
-            existing_record = existing_result.scalar_one_or_none()
 
-            if existing_record is not None:
-                existing_record.homeLatitude = contract.homeLatitude
-                existing_record.homeLongitude = contract.homeLongitude
-                existing_record.SourceType = payload.feature_type
-                existing_record.SourceId = payload.feature_id
-                existing_record.spentTimeSec = payload.delay_time
-                existing_record.distanceToCaseLocation = round(nearest_distance_m, 2)
-                existing_record.requiredVisitTimeSec = required_time_by_case.get(case_id)
-                existing_record.isOnRoute = is_on_route
-                existing_record.wasPlanned = was_planned
-                existing_record.distanceScore = nearest_dist_score
-                existing_record.durationScore = osrm_time_score
-                existing_record.paymentDueScore = payment_due_score
-                existing_record.visitHistoryScore = visit_history_score
-                existing_record.priorityScore = priority_score
-                existing_record.suspicion_score = total_score
-                existing_record.suspicion_level = suspicion_level
-                existing_record.suspicionReason = reason_payload
-                existing_record.algorithmVersion = ALGORITHM_VERSION
-                existing_record.updated_at = now
+            (
+                min_collected_seq,
+                max_collected_seq,
+            ) = self._calculate_route_sequence_evidence(
+                submitted_case_ids=submitted_case_ids,
+                planned_seq_by_case=planned_seq_by_case,
+            )
 
-                saved_records.append(existing_record)
-                updated_count += 1
-            else:
-                new_record = LTOSuspiciousClient(
-                    personId=person_id,
-                    visitDate=visit_date,
-                    caseId=case_id,
-                    homeLatitude=contract.homeLatitude,
-                    homeLongitude=contract.homeLongitude,
-                    SourceType=payload.feature_type,
-                    SourceId=payload.feature_id,
-                    spentTimeSec=payload.delay_time,
-                    distanceToCaseLocation=round(nearest_distance_m, 2),
-                    requiredVisitTimeSec=required_time_by_case.get(case_id),
-                    isOnRoute=is_on_route,
-                    wasPlanned=was_planned,
-                    distanceScore=nearest_dist_score,
-                    durationScore=osrm_time_score,
-                    paymentDueScore=payment_due_score,
-                    visitHistoryScore=visit_history_score,
-                    priorityScore=priority_score,
-                    suspicion_score=total_score,
-                    suspicion_level=suspicion_level,
-                    suspicionReason=reason_payload,
-                    algorithmVersion=ALGORITHM_VERSION,
-                    reviewStatus="PENDING",
-                    created_at=now,
-                    updated_at=now,
+            # -------------------------------------------------
+            # STEP 7: Load historical visit counts
+            # -------------------------------------------------
+
+            candidate_ids = list(
+                candidate_cases.keys()
+            )
+
+            history_count_by_case = (
+                await self.suspi_repo.get_historical_visit_counts(
+                    case_ids=candidate_ids,
+                    before_dt=start_dt,
                 )
-                self.db.add(new_record)
-                saved_records.append(new_record)
-                created_count += 1
+            )
 
-        await self.db.commit()
-        for rec in saved_records:
-            await self.db.refresh(rec)
+            history_count_by_case = (
+                history_count_by_case or {}
+            )
 
-        saved_records.sort(key=lambda r: r.suspicion_score, reverse=True)
+            # -------------------------------------------------
+            # STEP 8: Load existing suspicious records
+            # -------------------------------------------------
 
-        return {
-            "status": "success",
-            "personId": person_id,
-            "visitDate": visit_date,
-            "feature_id": payload.feature_id,
-            "feature_type": payload.feature_type,
-            "travelMode": travel_mode,
-            "delay_time_sec": payload.delay_time,
-            "buffer_radius_m": round(buffer_radius_m, 2),
-            "contractsInBufferCount": contracts_in_buffer_count,
-            "candidateCount": len(candidate_cases),
-            "createdCount": created_count,
-            "updatedCount": updated_count,
-            "suspiciousClients": saved_records,
-        }
+            existing_by_case = (
+                await self._load_existing_records(
+                    person_id=person_id,
+                    visit_date=visit_date,
+                    case_ids=candidate_ids,
+                )
+            )
+            # -------------------------------------------------
+            # STEP 8.5: Batch OSRM Table calculation
+            # -------------------------------------------------
+            #
+            # POINT candidates normally share one nearest point.
+            # LINESTRING candidates can have different nearest points.
+            # The helper handles both cases and preserves each candidate's
+            # original nearest-point -> client-home routing pair.
+
+            osrm_results = await self.osrm._get_osrm_table_distance_duration(
+                candidate_cases=candidate_cases,
+                osrm_base_url=osrm_base_url,
+                osrm_profile=osrm_profile,
+                fallback_speed_mps=speed_mps,
+                batch_size=50,
+            )
+
+            # -------------------------------------------------
+            # STEP 9: Prepare upsert
+            # -------------------------------------------------
+
+            now = now_myanmar()
+
+            created_count = 0
+            updated_count = 0
+
+            saved_records = []
+
+            # -------------------------------------------------
+            # STEP 10: Evaluate each candidate
+            # -------------------------------------------------
+
+            for case_id, candidate in candidate_cases.items():
+
+                (
+                    contract,
+                    nearest_distance_m,
+                    nearest_lon,
+                    nearest_lat,
+                ) = candidate
+
+                if (
+                    contract.homeLongitude is None
+                    or contract.homeLatitude is None
+                ):
+                    continue
+
+                # ---------------------------------------------
+                # OSRM Table result
+                # ---------------------------------------------
+
+                osrm_result = osrm_results.get(int(case_id))
+
+                if osrm_result is None:
+                    logger.warning(
+                        "No valid OSRM Table result for caseId=%s; skipping candidate",
+                        case_id,
+                    )
+                    continue
+
+                osrm_distance_m, osrm_duration_sec = osrm_result
+
+                # ---------------------------------------------
+                # Scoring
+                # ---------------------------------------------
+
+                scores = self._calculate_suspicion_scores(
+                    contract=contract,
+                    case_id=case_id,
+                    nearest_distance_m=nearest_distance_m,
+                    osrm_duration_sec=osrm_duration_sec,
+                    delay_time_sec=payload.delay_time,
+                    visit_date=visit_date,
+                    planned_seq_by_case=planned_seq_by_case,
+                    required_time_by_case=required_time_by_case,
+                    min_collected_seq=min_collected_seq,
+                    max_collected_seq=max_collected_seq,
+                    history_count_by_case=history_count_by_case,
+                )
+
+                # ---------------------------------------------
+                # Reason payload
+                # ---------------------------------------------
+
+                reason = {
+                    "featureType": feature_type,
+                    "featureId": payload.feature_id,
+                    "travelMode": travel_mode,
+                    "bufferRadiusM": round(
+                        buffer_radius_m,
+                        2,
+                    ),
+                    "osrmDistanceM": round(
+                        osrm_distance_m,
+                        2,
+                    ),
+                    "osrmDurationSec": round(
+                        osrm_duration_sec,
+                        2,
+                    ),
+                    "nearestDistanceM": round(
+                        nearest_distance_m,
+                        2,
+                    ),
+                    "nearestPoint": {
+                        "longitude": nearest_lon,
+                        "latitude": nearest_lat,
+                    },
+                    "delayTimeSec": payload.delay_time,
+                    **scores["reason"],
+                }
+
+                # ---------------------------------------------
+                # Update or insert
+                # ---------------------------------------------
+
+                existing_record = existing_by_case.get(
+                    case_id
+                )
+
+                if existing_record is not None:
+
+                    self._update_suspicious_record(
+                        record=existing_record,
+                        contract=contract,
+                        payload=payload,
+                        nearest_distance_m=nearest_distance_m,
+                        scores=scores,
+                        reason=reason,
+                        now=now,
+                    )
+
+                    saved_records.append(
+                        existing_record
+                    )
+
+                    updated_count += 1
+
+                else:
+
+                    new_record = (
+                        self._create_suspicious_record(
+                            person_id=person_id,
+                            visit_date=visit_date,
+                            case_id=case_id,
+                            contract=contract,
+                            payload=payload,
+                            nearest_distance_m=nearest_distance_m,
+                            scores=scores,
+                            reason=reason,
+                            now=now,
+                        )
+                    )
+
+                    self.db.add(new_record)
+
+                    saved_records.append(
+                        new_record
+                    )
+
+                    # Keep local cache synchronized
+                    existing_by_case[case_id] = new_record
+
+                    created_count += 1
+
+            # -------------------------------------------------
+            # STEP 11: Commit or flush
+            # -------------------------------------------------
+
+            if auto_commit:
+
+                await self.db.commit()
+
+                for record in saved_records:
+                    await self.db.refresh(record)
+
+            else:
+
+                await self.db.flush()
+
+            # -------------------------------------------------
+            # STEP 12: Sort results
+            # -------------------------------------------------
+
+            saved_records.sort(
+                key=lambda record: (
+                    record.suspicion_score or 0
+                ),
+                reverse=True,
+            )
+
+            # -------------------------------------------------
+            # STEP 13: Return response
+            # -------------------------------------------------
+
+            return {
+                "status": "success",
+                "personId": person_id,
+                "visitDate": visit_date,
+                "feature_id": payload.feature_id,
+                "feature_type": feature_type,
+                "travelMode": travel_mode,
+                "delay_time_sec": payload.delay_time,
+                "buffer_radius_m": round(
+                    buffer_radius_m,
+                    2,
+                ),
+                "contractsInBufferCount": (
+                    contracts_in_buffer_count
+                ),
+                "candidateCount": len(candidate_cases),
+                "createdCount": created_count,
+                "updatedCount": updated_count,
+                "suspiciousClients": saved_records,
+            }
+
+        except SQLAlchemyError:
+
+            if auto_commit:
+                await self.db.rollback()
+
+            logger.exception(
+                "Database error in suspicious client detection: "
+                "personId=%s visitDate=%s featureId=%s",
+                person_id,
+                visit_date,
+                payload.feature_id,
+            )
+
+            raise
+
+        except Exception:
+
+            if auto_commit:
+                await self.db.rollback()
+
+            logger.exception(
+                "Suspicious client detection failed: "
+                "personId=%s visitDate=%s featureId=%s",
+                person_id,
+                visit_date,
+                payload.feature_id,
+            )
+
+            raise

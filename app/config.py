@@ -5,7 +5,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 class Settings(BaseSettings):
-    PROJECT_NAME: str = "LTO Tracking Service"
+    PROJECT_NAME: str = "A Geolocation-Based LTO Operational Management & Intelligence System"
     DATABASE_URL: str
     REDIS_URL: str = "redis://localhost:6379/0"
     OSRM_BASE_URL: str
@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     OFFLINE_MIN_THRESHOLD_MINUTES: int = 15
     STOP_MIN_THRESHOLD_MINUTES: int = 3
     SCHEDULER_INTERVAL_MINUTES: int = 1
+    ROUTE_SCHEDULER_INTERVAL_MINUTES: int = 1
+
+
+
     MAX_WORKING_SEC: int = 8 * 60 * 60  # 8 hours in seconds
     COLLECTION_TIME_PER_CLIENT_SEC: float = 10.0 * 60  # 10 minutes average time spent per client in seconds
 
@@ -113,17 +117,18 @@ class Settings(BaseSettings):
     # Default alpha parameter for concave hull (adjust based on point density)
     ALPHA_SHAPE_PARAM: float = 1.2    
 
+    # Buffer Setting
+    # Buffer radius safety bounds (meters)
+    MIN_BUFFER_RADIUS_M: float = 50.0
+    MAX_BUFFER_RADIUS_M: float = 3000.0
 
-    ##------------------------------------------------------##
-    ## --------------Minimun Speed Settings ----------------##
-    ##------------------------------------------------------##
-#     MIN_SPEED_KMH = {
-#     TravelMode.MOTORCYCLE: 5.0,
-#     TravelMode.CAR: 5.0,
-#     TravelMode.BICYCLE: 3.0,
-#     TravelMode.FOOT: 1.0,
-#     TravelMode.BUS_WALKING: 1.0,
-# }
+
+    # OSRM payload count
+    MAX_OSRM_WAYPOINTS: int = 80
+
+
+    
+    
 
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",

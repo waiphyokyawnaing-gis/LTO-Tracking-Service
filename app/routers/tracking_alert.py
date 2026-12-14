@@ -11,7 +11,7 @@ from app.core.security import verify_api_key
 from app.models.api_key import ApiKey
 
 
-router = APIRouter(prefix="/tracking-alert", tags=["3. Tracking Alert API"])
+router = APIRouter(prefix="/tracking-alert", tags=["5. Tracking Alert API"])
 
 
 

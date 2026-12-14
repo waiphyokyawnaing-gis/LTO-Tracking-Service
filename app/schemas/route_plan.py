@@ -1,7 +1,6 @@
 from pydantic import BaseModel, Field
 from typing import List, Optional
-from uuid import UUID
-from datetime import datetime
+from datetime import datetime, date
 from app.core.constants import (
     PlanStatus, PlanStopStatus,  StopType,
      TravelMode, RouteMode,
@@ -17,42 +16,57 @@ from app.core.constants import (
 #                                                     
 
 class Location(BaseModel):
-    contractLatitude: float
-    contractLongitude: float
+    latitude: float
+    longitude: float
 
 class CreateRoutePlanRequest(BaseModel):
     planBy: int
-    planDate: datetime
+    planDate: date
     travelMode: TravelMode 
     startLocation: Location
 
 class SelectStops(BaseModel):
     selectionOrder: int
-    contractId: str
+    caseId: int
 
 class StopStatus(BaseModel):
-    stopPlanId: int
-    stopStatus: PlanStopStatus
+    planStopId: int = Field(
+        ...,
+        description="Unique ID of the route plan stop.",
+        examples=[1]
+    )
+
+    stopStatus: PlanStopStatus = Field(
+        ...,
+        description=(
+            "Stop review status: "
+            "PND = Pending, "
+            "APR = Approved, "
+            "REJ = Rejected."
+        ),
+        examples=["APR"]
+    )
+
 
 class PlanAuditRequest(BaseModel):
     reviewBy: int
-    routePlanId: UUID
+    routePlanId: int
     stop_list: List[StopStatus]
 
 class AddPlanStopsRequest(BaseModel):
-    routePlanId: UUID = Field(..., description="The temporary UUID generated during the preview phase")
+    routePlanId: int = Field(..., description="The temporary ID generated during the preview phase")
     routeMode: RouteMode
-    contractList: list[SelectStops]
+    caseList: list[SelectStops]
 
 class RouteStopSchema(BaseModel):
     stopType: StopType = Field(..., description="0 for START, 1 for CONTRACT")
     selectionOrder: Optional[int] = Field(None, description="The order selected by LTO. NULL for START.")
     sequenceNo: int = Field(..., description="The final optimized order. 0 for START.")
     
-    contractId: Optional[str] = Field(None, max_length=25, description="NULL if stopType is START")
+    caseId: Optional[int] = Field(None, description="NULL if stopType is START")
     
-    contractLatitude: float = Field(..., ge=-90, le=90)
-    contractLongitude: float = Field(..., ge=-180, le=180)
+    planLatitude: float = Field(..., ge=-90, le=90)
+    planLongitude: float = Field(..., ge=-180, le=180)
     
     homeLocationStatus: Optional[HomeLocationStatus] = None
     visitDuration_sec: int = Field(..., ge=0, description="Pre-calculated visit duration")
@@ -74,7 +88,8 @@ class RouteSegmentSchema(BaseModel):
 
 class RouteConfirmRequest(BaseModel):
     planBy: int
-    routePlanId: UUID = Field(..., description="The temporary UUID generated during the preview phase")
+    planDate: date
+    routePlanId: int = Field(..., description="The temporary ID generated during the preview phase")
     travelMode: TravelMode
     routeMode: RouteMode
     sequenceChanged: bool
@@ -95,7 +110,7 @@ class RouteConfirmRequest(BaseModel):
 
 class ReviewPlansRequest(BaseModel):
 
-    lto_ids: list[int]
+    Reviewers: list[int]
 
 #     ____     ___  _____ ____    ___   ____    _____   ___ 
 #    |    \   /  _]/ ___/|    \  /   \ |    \  / ___/  /  _]
@@ -110,7 +125,7 @@ class ReviewPlansRequest(BaseModel):
 class StopResponse(BaseModel):
     planStopId: int
     sequenceNo: Optional[int]
-    contractId: str
+    caseId: str
     travelDistance_m: float
     travelDuration_sec: int
     visitDuration_sec: int
@@ -121,18 +136,19 @@ class StopResponse(BaseModel):
 
 class RoutePlanCreateResponse(BaseModel):
     planBy: int
-    routePlanId: UUID = Field(..., description="The temporary UUID generated during the preview phase")
+    routePlanId: int = Field(..., description="The temporary ID generated during the preview phase")
     planDate: datetime
     stopType: StopType
     stopStatus: PlanStopStatus
     sequenceNo: int
     travelMode: TravelMode
-    contractLatitude: float
-    contractLongitude: float
+    planLatitude: float
+    planLongitude: float
 
 class RoutePreviewResponse(BaseModel):
     planBy: int
-    routePlanId: UUID = Field(..., description="The temporary UUID generated during the preview phase")
+    planDate: date
+    routePlanId: int = Field(..., description="The temporary ID generated during the preview phase")
     travelMode: TravelMode
     routeMode: RouteMode
     sequenceChanged: bool

@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import verify_api_key
 from app.database import get_db
 from app.schemas.tracking_route import CurrentRouteSummaryResponse
-from app.services.tracking_service.tracking_route import RouteService
+from app.services.tracking_route.tracking_route import RouteService
 from app.config import settings
 
 router = APIRouter(

@@ -9,29 +9,31 @@ from app.schemas.service_area import ContractLocation
 class ServiceAreaRepository:
     def __init__(self, db: AsyncSession):
         self.db = db    
-
+    
     async def get_unplanned_contracts(
-        self: AsyncSession,
+        self,
         assignTo: int,
         excludeCaseId: int,
-        planDate: date
+        planDate: date,
     ) -> list[ContractLocation]:
 
         plan_exists = exists().where(
             LtoPlanStop.caseId == LtoAssignContract.caseId,
-            LtoPlanStop.planDate == planDate
+            LtoPlanStop.planDate == planDate,
         )
 
         stmt = (
             select(
                 LtoAssignContract.caseId.label("caseId"),
                 LtoAssignContract.homeLatitude.label("lat"),
-                LtoAssignContract.homeLongitude.label("lon")
+                LtoAssignContract.homeLongitude.label("lon"),
             )
             .where(
                 LtoAssignContract.assignedTo == assignTo,
                 LtoAssignContract.caseId != excludeCaseId,
-                ~plan_exists
+                ~plan_exists,
+                LtoAssignContract.homeLatitude.is_not(None),
+                LtoAssignContract.homeLongitude.is_not(None),
             )
             .order_by(LtoAssignContract.caseId)
         )
@@ -41,7 +43,6 @@ class ServiceAreaRepository:
         rows = result.mappings().all()
 
         return [
-            ContractLocation(**row)
+            ContractLocation(**dict(row))
             for row in rows
-            if row["lat"] is not None and row["lon"] is not None
         ]

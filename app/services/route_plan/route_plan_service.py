@@ -1,6 +1,7 @@
 from sqlalchemy import select, func, update, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
 import json
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
@@ -24,6 +25,7 @@ from app.repositories.route_plan_repo.plan_stop_repository import PlanStopReposi
 from app.repositories.route_plan_repo.plan_segment_repository import PlanSegmentRepository
 from app.config import settings
 
+TIMEZONE = ZoneInfo(settings.TIMEZONE)
 
 
 class RoutePlanService:
@@ -35,7 +37,7 @@ class RoutePlanService:
     
     async def get_plan(
         self,
-        plan_id: UUID,
+        plan_id: int,
     ):
         """
         Get a single route plan by plan_id.
@@ -47,7 +49,7 @@ class RoutePlanService:
         stmt = (
             select(LtoPlanStop)
             .where(
-                LtoPlanStop.plan_id == plan_id
+                LtoPlanStop.routePlanId == plan_id
             )
         )
 
@@ -60,18 +62,19 @@ class RoutePlanService:
 
         stmt = (
             select(
-                LtoPlanStop.lto_id,
-                LtoPlanStop.sequence_no,
-                LtoPlanStop.selection_order,
-                LtoPlanStop.travel_mode,
-                LtoPlanStop.latitude,
-                LtoPlanStop.longitude,
+                LtoPlanStop.planBy,
+                LtoPlanStop.sequenceNo,
+                LtoPlanStop.selectionOrder,
+                LtoPlanStop.travelMode,
+                LtoPlanStop.planLatitude,
+                LtoPlanStop.planLongitude,
+                LtoPlanStop.planDate,
             )
             .where(
-                LtoPlanStop.plan_id == plan_id
+                LtoPlanStop.routePlanId == plan_id
             )
             .order_by(
-                LtoPlanStop.sequence_no
+                LtoPlanStop.sequenceNo
             )
         )
 
@@ -81,12 +84,13 @@ class RoutePlanService:
 
         return [
             {   
-                "lto_id": row.lto_id,
-                "sequence_no": row.sequence_no,
-                "selection_order": row.selection_order,
-                "travel_mode": row.travel_mode,
-                "latitude": row.latitude,
-                "longitude": row.longitude,
+                "planBy": row.planBy,
+                "sequenceNo": row.sequenceNo,
+                "selectionOrder": row.selectionOrder,
+                "travelMode": row.travelMode,
+                "latitude": row.planLatitude,
+                "longitude": row.planLongitude,
+                "planDate": row.planDate,
             }
             for row in rows
         ]
@@ -104,7 +108,7 @@ class RoutePlanService:
             stmt = (
                 select(
                     func.max(
-                        LtoPlanStop.sequence_no
+                        LtoPlanStop.sequenceNo
                     )
                 )
                 .where(
@@ -142,75 +146,94 @@ class RoutePlanService:
 #    / /__| | |  __/ (_| | ||  __/ / ___/| | (_| | | | |
 #    \____/_|  \___|\__,_|\__\___| \/    |_|\__,_|_| |_|
 #                                                                                                                    
+    
+
     async def create_plan(
-                            self,
-                            lto_id: int,
-                            data,
-                        ):
+        self,
+        planBy: int,
+        data,
+    ):
 
         # ==========================================
-        # 1. Check whether today's plan already exists
+        # 1. Check whether plan already exists
         # ==========================================
 
-        result = await self.db.execute(
-            select(LtoPlanStop)
-            .where(
-                LtoPlanStop.lto_id == lto_id,
-                LtoPlanStop.plan_date == data.plan_date,
+        existing_plan = await self.db.scalar(
+            select(
+                select(LtoPlanStop.planStopId)
+                .where(
+                    LtoPlanStop.planBy == planBy,
+                    LtoPlanStop.planDate == data.planDate,
+                )
+                .exists()
             )
         )
-
-        existing_plan = result.scalar_one_or_none()
-
 
         if existing_plan:
             raise HTTPException(
                 status_code=409,
                 detail=(
                     f"You already created a plan "
-                    f"for {data.plan_date}."
+                    f"for {data.planDate}."
                 ),
             )
 
         # ==========================================
-        # 2. Create START point
+        # 2. Create Route Plan ID
+        # ==========================================
+
+        route_plan_id = int(
+            f"{data.planDate.strftime('%Y%m%d')}{planBy}"
+        )
+
+        # ==========================================
+        # 3. Create START point
         # ==========================================
 
         new_plan = LtoPlanStop(
-            lto_id=lto_id,
-            plan_id=uuid4(),
-            plan_date=data.plan_date,
-            stop_type=StopType.START,
-            sequence_no=0,
-            selection_order=0,
-            latitude=data.start_location.latitude,
-            longitude=data.start_location.longitude,
-            travel_mode=data.travel_mode,
-            stop_status=PlanStopStatus.PENDING,
-            route_mode=RouteMode.LTO_ORDER,
-            plan_status=PlanStatus.DRAFT,
+            planBy=planBy,
+            routePlanId=route_plan_id,
+            planDate=data.planDate,
+            stopType=StopType.START,
+            sequenceNo=0,
+            selectionOrder=0,
+            planLatitude=data.startLocation.latitude,
+            planLongitude=data.startLocation.longitude,
+            travelMode=data.travelMode,
+            stopStatus=PlanStopStatus.PENDING,
+            routeMode=RouteMode.LTO_ORDER,
+            planStatus=PlanStatus.DRAFT,
+            plannedAt= datetime.now(TIMEZONE).replace(tzinfo=None)
         )
 
         self.db.add(new_plan)
 
         # ==========================================
-        # 3. Save
+        # 4. Save
         # ==========================================
 
         try:
             await self.db.commit()
             await self.db.refresh(new_plan)
 
-        except IntegrityError:
+        except IntegrityError as e:
             await self.db.rollback()
+
+            print("Original DB Error:", repr(e.orig))
+            print("Error Type:", type(e.orig).__name__)
 
             raise HTTPException(
                 status_code=409,
-                detail=(
-                    f"You already created a plan "
-                    f"for {data.plan_date}."
-                ),
-            )
+                detail=str(e.orig)
+            ) from e
+        
+        # except IntegrityError as e:
+        #     await self.db.rollback()
+
+        #     raise HTTPException(
+        #         status_code=409,
+        #         detail="Route plan conflicts with existing data."
+        #     ) from e
 
         return new_plan
 #       __             _           ___                _               
@@ -229,73 +252,76 @@ class RoutePlanService:
             # =========================================================
 
             route_plan = await self.get_plan_stops(
-                request.plan_id
+                request.routePlanId
             )
 
             if not route_plan:
                 raise ValueError(
-                    f"Route plan {request.plan_id} not found"
+                    f"Route plan {request.routePlanId} not found"
                 )
 
             # Existing plan's LTO
-            lto_id = route_plan[0]["lto_id"]
+            lto_id = route_plan[0]["planBy"]
+
+            # Existing plan's date
+            plan_date = route_plan[0]["planDate"]
 
             # Existing travel mode
-            travel_mode = route_plan[0]["travel_mode"]
+            travel_mode = route_plan[0]["travelMode"]
 
             # Last existing point
             last_point = max(
                 route_plan,
-                key=lambda x: x["sequence_no"]
+                key=lambda x: x["sequenceNo"]
             )
 
             # =========================================================
             # 2. Prepare selected contracts
             # =========================================================
 
-            if not request.contract_list:
+            if not request.caseList:
                 raise ValueError(
-                    "At least one contract is required"
+                    "At least one case is required"
                 )
 
-            contracts = []
+            cases = []
 
-            for selected_stop in request.contract_list:
+            for selected_stop in request.caseList:
 
-                contract_id = selected_stop.contract_id
+                case_id = selected_stop.caseId
 
                 location = await self.proposal_repository.get_contract_location(
-                            lto_id=lto_id,
-                            contract_id=contract_id,
+                            assigned_to=lto_id,
+                            case_id=case_id,
                         )
 
                 if location is None:
                     raise ValueError(
-                        f"Contract {contract_id} not found"
+                        f"Casse {case_id} not found"
                     )
 
-                latitude = location["contract_lat"]
-                longitude = location["contract_lon"]
+                latitude = location["home_lat"]
+                longitude = location["home_lon"]
                 loc_status = location["home_status"]
 
                 if latitude is None or longitude is None:
                     raise ValueError(
-                        f"Contract {contract_id} "
+                        f"Case {case_id} "
                         "has no valid home location"
                     )
 
-                contracts.append(
+                cases.append(
                     {
-                        "contract_id": contract_id,
+                        "caseId": case_id,
 
                         # User-selected order
-                        "selection_order":
-                            selected_stop.selection_order,
+                        "selectionOrder":
+                            selected_stop.selectionOrder,
 
-                        "latitude": latitude,
-                        "longitude": longitude,
+                        "caseLatitude": float(latitude),
+                        "caseLongitude": float(longitude),
 
-                        "home_location_status":
+                        "homeLocationStatus":
                             loc_status,
                     }
                 )
@@ -317,12 +343,12 @@ class RoutePlanService:
                 )
             ]
 
-            for contract in contracts:
+            for case in cases:
 
                 coordinates.append(
                     (
-                        contract["longitude"],
-                        contract["latitude"],
+                        case["caseLongitude"],
+                        case["caseLatitude"],
                     )
                 )
 
@@ -335,8 +361,7 @@ class RoutePlanService:
             )
 
             optimize = (
-                request.route_mode
-                == RouteMode.OPTIMIZED
+                request.routeMode == RouteMode.OPTIMIZED
             )
 
             # =========================================================
@@ -377,12 +402,12 @@ class RoutePlanService:
             # ---------------------------------------------------------
 
             stops.append({
-                "stop_type": StopType.START,
-                "selection_order": last_point["selection_order"],
-                "sequence_no": last_point["sequence_no"],
-                "latitude": last_point["latitude"],
-                "longitude": last_point["longitude"],
-                "visit_duration_sec": 0,
+                "stopType": StopType.START,
+                "selectionOrder": last_point["selectionOrder"],
+                "sequenceNo": last_point["sequenceNo"],
+                "planLatitude": float(last_point["latitude"]),
+                "planLongitude": float(last_point["longitude"]),
+                "visitDuration_sec": 0,
             })
             # =========================================================
             # 7. Map optimized indices back to contracts
@@ -392,6 +417,14 @@ class RoutePlanService:
                 "optimized_indices",
                 list(range(len(coordinates)))
             )
+
+            if (
+                len(optimized_indices) != len(coordinates)
+                or sorted(optimized_indices) != list(range(len(coordinates)))
+            ):
+                raise ValueError(
+                    f"Invalid optimized route indices: {optimized_indices}"
+                )
 
             # Example:
             #
@@ -420,23 +453,23 @@ class RoutePlanService:
 
                 # coordinates index 1 corresponds
                 # to contracts[0]
-                contract_index = original_index - 1
+                case_index = original_index - 1
 
                 if (
-                    contract_index < 0
-                    or contract_index >= len(contracts)
+                    case_index < 0
+                    or case_index >= len(cases)
                 ):
                     raise ValueError(
                         f"Invalid optimized index: "
                         f"{original_index}"
                     )
 
-                contract = contracts[
-                    contract_index
+                case = cases[
+                    case_index
                 ]
 
                 selection_order = (
-                    contract["selection_order"]
+                    case["selectionOrder"]
                 )
 
                 # -----------------------------------------------------
@@ -452,8 +485,8 @@ class RoutePlanService:
 
                 visit_duration = (
                     calculate_visit_duration(
-                        contract[
-                            "home_location_status"
+                        case[
+                            "homeLocationStatus"
                         ]
                     )
                 )
@@ -467,32 +500,47 @@ class RoutePlanService:
                 # -----------------------------------------------------
 
                 stops.append({
-                    "stop_type": StopType.CONTRACT,
+                    "stopType": StopType.CONTRACT,
 
-                    "contract_id": contract["contract_id"],
+                    "caseId": case["caseId"],
 
-                    "selection_order": selection_order,
+                    "selectionOrder": selection_order,
 
-                    "sequence_no": sequence_no,
+                    "sequenceNo": sequence_no,
 
-                    "latitude": contract["latitude"],
+                    "planLatitude": case["caseLatitude"],
 
-                    "longitude": contract["longitude"],
+                    "planLongitude": case["caseLongitude"],
 
-                    "home_location_status": loc_status,
+                    "homeLocationStatus": case["homeLocationStatus"],
 
-                    "visit_duration_sec": visit_duration,
+                    "visitDuration_sec": visit_duration,
                 })
 
             # =========================================================
-            # 8. Calculate route totals
+            # 8. Normalize route segments
             # =========================================================
-
-            segments = route_result.get(
+            raw_segments = route_result.get(
                 "segments",
                 []
             )
 
+            segments = []
+
+            for index, segment in enumerate(raw_segments, start=1):
+
+                segment_data = dict(segment)
+
+                # Normalize snake_case to camelCase
+                segment_data["sequenceNo"] = segment_data.pop(
+                    "sequenceNo",
+                    segment_data.pop("sequenceNo", index)
+                )
+
+                segments.append(segment_data)
+            # =========================================================
+            # 9. Calculate route totals
+            # ========================================================
             total_distance_m = sum(
                 float(
                     segment.get(
@@ -519,31 +567,33 @@ class RoutePlanService:
             )
 
             # =========================================================
-            # 9. Response
+            # 10. Response
             # =========================================================
 
             return RoutePreviewResponse(
-                lto_id= lto_id,
+                planBy= lto_id,
 
-                plan_id=str(request.plan_id),
+                routePlanId=request.routePlanId,
 
-                travel_mode= travel_mode,
+                travelMode= travel_mode,
 
-                route_mode=request.route_mode,
+                planDate= plan_date,
 
-                sequence_changed=sequence_changed,
+                routeMode=request.routeMode,
 
-                total_distance_m=total_distance_m,
+                sequenceChanged=sequence_changed,
 
-                total_travel_duration_sec=(
+                totalDistance_m=total_distance_m,
+
+                totalTravelDuration_sec=(
                     total_travel_duration_sec
                 ),
 
-                total_visit_duration_sec=(
+                totalVisitDuration_sec=(
                     total_visit_duration
                 ),
 
-                total_duration_sec=(
+                totalDuration_sec=(
                     total_duration_sec
                 ),
 
@@ -582,12 +632,12 @@ class RoutePlanService:
 
             start_stop = request.stops[0]
 
-            if start_stop.stop_type != StopType.START:
+            if start_stop.stopType != StopType.START:
                 raise ValueError(
                     "First stop must be START."
                 )
 
-            start_sequence = start_stop.sequence_no
+            start_sequence = start_stop.sequenceNo
 
             # =====================================================
             # 2. Find existing START stop
@@ -596,9 +646,8 @@ class RoutePlanService:
             stmt = (
                 select(LtoPlanStop)
                 .where(
-                    LtoPlanStop.plan_id == request.plan_id,
-                    LtoPlanStop.sequence_no == start_sequence,
-                    # LtoPlanStop.stop_type == StopType.START,
+                    LtoPlanStop.routePlanId == request.routePlanId,
+                    LtoPlanStop.sequenceNo == start_sequence,
                 )
             )
 
@@ -610,7 +659,7 @@ class RoutePlanService:
                 raise ValueError(
                     f"Existing START stop with sequence "
                     f"{start_sequence} was not found for "
-                    f"plan {request.plan_id}"
+                    f"plan {request.routePlanId}"
                 )
 
             # =====================================================
@@ -625,7 +674,7 @@ class RoutePlanService:
                 # Existing START
                 # -----------------------------------------------
 
-                if stop.stop_type == StopType.START:
+                if stop.stopType == StopType.START:
                     continue
 
                 # -----------------------------------------------
@@ -634,7 +683,7 @@ class RoutePlanService:
 
                 new_sequence = (
                     start_sequence
-                    + stop.sequence_no
+                    + stop.sequenceNo
                 )
 
                 # -----------------------------------------------
@@ -643,19 +692,19 @@ class RoutePlanService:
 
                 home_status = None
 
-                if stop.home_location_status is not None:
+                if stop.homeLocationStatus is not None:
 
                     if isinstance(
-                        stop.home_location_status,
+                        stop.homeLocationStatus,
                         HomeLocationStatus,
                     ):
                         home_status = (
-                            stop.home_location_status.value
+                            stop.homeLocationStatus.value
                         )
                     else:
                         home_status = (
                             HomeLocationStatus(
-                                stop.home_location_status
+                                stop.homeLocationStatus
                             ).value
                         )
 
@@ -665,39 +714,41 @@ class RoutePlanService:
 
                 stop_model = LtoPlanStop(
 
-                    plan_id=request.plan_id,
+                    routePlanId=request.routePlanId,
 
-                    lto_id=request.lto_id,
+                    planBy=request.planBy,
 
-                    plan_date=date.today(),
+                    planDate=request.planDate,
 
-                    stop_type=stop.stop_type,
+                    stopType=stop.stopType,
 
-                    selection_order=(
-                        stop.selection_order
+                    selectionOrder=(
+                        stop.selectionOrder
                     ),
 
-                    sequence_no=new_sequence,
+                    sequenceNo=new_sequence,
 
-                    contract_id=stop.contract_id,
+                    caseId=stop.caseId,
 
-                    latitude=stop.latitude,
+                    planLatitude=stop.planLatitude,
 
-                    longitude=stop.longitude,
+                    planLongitude=stop.planLongitude,
 
-                    home_location_status=home_status,
+                    homeLocationStatus=home_status,
 
-                    visit_duration_sec=(
-                        stop.visit_duration_sec
+                    visitDuration_sec=(
+                        stop.visitDuration_sec
                     ),
 
-                    stop_status=PlanStopStatus.PENDING,
+                    stopStatus=PlanStopStatus.PENDING,
 
-                    travel_mode=request.travel_mode,
+                    travelMode=request.travelMode,
 
-                    route_mode=request.route_mode,
+                    routeMode=request.routeMode,
 
-                    plan_status=PlanStatus.DRAFT,
+                    planStatus=PlanStatus.DRAFT,
+
+                    plannedAt=datetime.now(TIMEZONE).replace(tzinfo=None)
                 )
 
                 stop_models.append(
@@ -726,8 +777,8 @@ class RoutePlanService:
             # Start with EXISTING START stop.
 
             stop_id_map = {
-                existing_start.sequence_no:
-                    existing_start.plan_stop_id
+                existing_start.sequenceNo:
+                    existing_start.planStopId
             }
 
             # Add newly created contract stops.
@@ -735,8 +786,8 @@ class RoutePlanService:
             for stop in stop_models:
 
                 stop_id_map[
-                    stop.sequence_no
-                ] = stop.plan_stop_id
+                    stop.sequenceNo
+                ] = stop.planStopId
 
             # Example:
             #
@@ -756,7 +807,7 @@ class RoutePlanService:
             for segment in request.segments:
 
                 segment_sequence = (
-                    segment.sequence_no
+                    segment.sequenceNo
                 )
 
                 route_sequence = (
@@ -818,12 +869,12 @@ class RoutePlanService:
                 # -----------------------------------------------
 
                 travel_mode = (
-                    segment.travel_mode
+                    segment.travelMode
                     if hasattr(
                         segment,
-                        "travel_mode",
+                        "travelMode",
                     )
-                    else request.travel_mode
+                    else request.travelMode
                 )
 
                 # If Enum, store its value.
@@ -841,17 +892,17 @@ class RoutePlanService:
 
                 segment_model = LtoPlanRouteSegment(
 
-                    plan_id=request.plan_id,
+                    routePlanId=request.routePlanId,
 
-                    sequence_no=(
+                    sequenceNo=(
                         route_sequence 
                     ),
 
-                    from_stop_id=from_id,
+                    fromStopId=from_id,
 
-                    to_stop_id=to_id,
+                    toStopId=to_id,
 
-                    travel_mode=travel_mode,
+                    travelMode=travel_mode,
 
                     distance_m=(
                         segment.distance_m
@@ -889,8 +940,8 @@ class RoutePlanService:
             await self.db.commit()
 
             return {
-                "plan_id": str(
-                    request.plan_id
+                "routePlanId": str(
+                    request.routePlanId
                 ),
                 "status": "CONFIRMED",
             }
@@ -927,12 +978,12 @@ class RoutePlanService:
 #                                      |_|                                                                                                                                                        \__|                              
     async def submit_plan(
         self,
-        plan_id: UUID,
+        routePlanId: int,
     ):
         """
         Submit a route plan.
 
-        Validation rules:
+        Validation rules: (လုပ်ချင်တဲ့ပုံစံ)
 
             MIN_DURATION_FOR_ROUTE_PROPOSE
                 <=
@@ -958,10 +1009,10 @@ class RoutePlanService:
             stmt = (
                 select(LtoPlanStop)
                 .where(
-                    LtoPlanStop.plan_id == plan_id
+                    LtoPlanStop.routePlanId == routePlanId
                 )
                 .order_by(
-                    LtoPlanStop.sequence_no
+                    LtoPlanStop.sequenceNo
                 )
             )
 
@@ -971,19 +1022,19 @@ class RoutePlanService:
 
             if not stops:
                 raise ValueError(
-                    f"Route plan {plan_id} not found."
+                    f"Route plan {routePlanId} not found."
                 )
 
             # =====================================================
             # 2. Check current plan status
             # =====================================================
             
-            current_status = stops[0].plan_status
+            current_status = stops[0].planStatus
 
             if current_status != PlanStatus.DRAFT:
 
                 raise ValueError(
-                    f"Plan {plan_id} cannot be submitted. "
+                    f"Plan {routePlanId} cannot be submitted. "
                     f"Current status is "
                     f"{current_status.value if hasattr(current_status, 'value') else current_status}."
                 )
@@ -991,8 +1042,8 @@ class RoutePlanService:
             # =====================================================
             # 3. Calculate stop count
             # =====================================================
-            submitted_at = datetime.utcnow()
-            stop_count = len(stops)
+            submitted_at = datetime.now(TIMEZONE).replace(tzinfo=None)
+            stop_count = (len(stops)-1)
 
             if (
                 stop_count
@@ -1010,7 +1061,7 @@ class RoutePlanService:
             # =====================================================
 
             total_visit_duration_sec = sum(
-                stop.visit_duration_sec or 0
+                stop.visitDuration_sec or 0
                 for stop in stops
             )
 
@@ -1020,8 +1071,8 @@ class RoutePlanService:
             segment_stmt = (
                 select(LtoPlanRouteSegment)
                 .where(
-                    LtoPlanRouteSegment.plan_id
-                    == plan_id
+                    LtoPlanRouteSegment.routePlanId
+                    == routePlanId
                 )
             )
 
@@ -1034,7 +1085,7 @@ class RoutePlanService:
             if not segments:
 
                 raise ValueError(
-                    f"Route plan {plan_id} has no route segments."
+                    f"Route plan {routePlanId} has no route segments."
                 )
 
             # =====================================================
@@ -1067,33 +1118,33 @@ class RoutePlanService:
                 settings.MAX_DURATION_FOR_ROUTE_PROPOSE
             )
 
-            # =====================================================
-            # 9. Validate minimum duration
-            # =====================================================
+            # # =====================================================
+            # # 9. Validate minimum duration
+            # # =====================================================
 
-            if total_duration_sec < min_duration:
+            # if total_duration_sec < min_duration:
 
-                raise ValueError(
-                    f"Total route duration is too short. "
-                    f"Minimum required: "
-                    f"{min_duration / 3600:.1f} hours. "
-                    f"Current duration: "
-                    f"{total_duration_sec / 3600:.2f} hours."
-                )
+            #     raise ValueError(
+            #         f"Total route duration is too short. "
+            #         f"Minimum required: "
+            #         f"{min_duration / 3600:.1f} hours. "
+            #         f"Current duration: "
+            #         f"{total_duration_sec / 3600:.2f} hours."
+            #     )
 
-            # =====================================================
-            # 10. Validate maximum duration
-            # =====================================================
+            # # =====================================================
+            # # 10. Validate maximum duration
+            # # =====================================================
 
-            if total_duration_sec > max_duration:
+            # if total_duration_sec > max_duration:
 
-                raise ValueError(
-                    f"Total route duration exceeds the maximum. "
-                    f"Maximum allowed: "
-                    f"{max_duration / 3600:.1f} hours. "
-                    f"Current duration: "
-                    f"{total_duration_sec / 3600:.2f} hours."
-                )
+            #     raise ValueError(
+            #         f"Total route duration exceeds the maximum. "
+            #         f"Maximum allowed: "
+            #         f"{max_duration / 3600:.1f} hours. "
+            #         f"Current duration: "
+            #         f"{total_duration_sec / 3600:.2f} hours."
+            #     )
 
             # =====================================================
             # 11. Update ALL stops
@@ -1102,11 +1153,11 @@ class RoutePlanService:
             update_stmt = (
                 update(LtoPlanStop)
                 .where(
-                    LtoPlanStop.plan_id == plan_id
+                    LtoPlanStop.routePlanId == routePlanId
                 )
                 .values(
-                    plan_status=PlanStatus.SUBMITTED,
-                    submitted_at=submitted_at
+                    planStatus=PlanStatus.SUBMITTED,
+                    submittedAt=submitted_at
                 )
             )
 
@@ -1119,7 +1170,7 @@ class RoutePlanService:
             if updated_count == 0:
 
                 raise ValueError(
-                    f"No stops found for plan {plan_id}."
+                    f"No stops found for plan {routePlanId}."
                 )
 
             # =====================================================
@@ -1133,13 +1184,13 @@ class RoutePlanService:
             # =====================================================
 
             return {
-                "plan_id": str(plan_id),
+                "routePlanId": int(routePlanId),
 
                 "status": (
                     PlanStatus.SUBMITTED
                 ),
 
-                "stop_count": stop_count,
+                "case_count": stop_count,
 
                 "updated_stop_count": (
                     updated_count
@@ -1170,7 +1221,7 @@ class RoutePlanService:
                     max_duration / 3600
                 ),
 
-                "submitted_at": (
+                "submittedAt": (
                     submitted_at
                 ),
             }
@@ -1188,8 +1239,8 @@ class RoutePlanService:
 #                                                  |_|        
     async def review_stops(
         self,
-        leader_id: int,
-        plan_id: UUID,
+        reviewerId: int,
+        routePlanId: int,
         stop_list: list[StopStatus],
     ):
         """
@@ -1223,7 +1274,7 @@ class RoutePlanService:
             # Build:
             #
             # {
-            #     plan_stop_id: status
+            #     planStopId: status
             # }
             # -----------------------------------------------------
 
@@ -1231,8 +1282,8 @@ class RoutePlanService:
 
             for item in stop_list:
 
-                stop_id = item.stop_plan_id
-                status = item.stop_status
+                stop_id = item.planStopId
+                status = item.stopStatus
 
                 if stop_id in requested_status:
                     raise ValueError(
@@ -1248,10 +1299,10 @@ class RoutePlanService:
             stmt = (
                 select(LtoPlanStop)
                 .where(
-                    LtoPlanStop.plan_id == plan_id
+                    LtoPlanStop.routePlanId == routePlanId
                 )
                 .order_by(
-                    LtoPlanStop.sequence_no
+                    LtoPlanStop.sequenceNo
                 )
             )
 
@@ -1261,7 +1312,7 @@ class RoutePlanService:
 
             if not stops:
                 raise ValueError(
-                    f"Plan {plan_id} has no stops."
+                    f"Plan {routePlanId} has no stops."
                 )
 
             # =====================================================
@@ -1269,7 +1320,7 @@ class RoutePlanService:
             # =====================================================
 
             existing_ids = {
-                stop.plan_stop_id
+                stop.planStopId
                 for stop in stops
             }
 
@@ -1294,12 +1345,12 @@ class RoutePlanService:
             for stop in stops:
 
                 if (
-                    stop.plan_stop_id in requested_ids
-                    and stop.stop_type == StopType.START
+                    stop.planStopId in requested_ids
+                    and stop.stopType == StopType.START
                 ):
 
                     status = requested_status[
-                        stop.plan_stop_id
+                        stop.planStopId
                     ]
 
                     if status == PlanStopStatus.REJECTED:
@@ -1317,11 +1368,11 @@ class RoutePlanService:
 
             for stop in stops:
 
-                if stop.plan_stop_id not in requested_ids:
+                if stop.planStopId not in requested_ids:
                     continue
 
                 new_status = requested_status[
-                    stop.plan_stop_id
+                    stop.planStopId
                 ]
 
                 # ---------------------------------------------
@@ -1330,14 +1381,16 @@ class RoutePlanService:
 
                 if new_status == PlanStopStatus.APPROVED:
 
-                    stop.stop_status = (
+                    stop.stopStatus = (
                         PlanStopStatus.APPROVED
                     )
 
-                    stop.checked_by = leader_id
+                    stop.reviewby = reviewerId
+
+                    stop.reviewedAt = datetime.now(TIMEZONE).replace(tzinfo=None)
 
                     approved_ids.add(
-                        stop.plan_stop_id
+                        stop.planStopId
                     )
 
                 # ---------------------------------------------
@@ -1346,14 +1399,16 @@ class RoutePlanService:
 
                 elif new_status == PlanStopStatus.REJECTED:
 
-                    stop.stop_status = (
+                    stop.stopStatus = (
                         PlanStopStatus.REJECTED
                     )
 
-                    stop.checked_by = leader_id
+                    stop.reviewby = reviewerId
+
+                    stop.reviewedAt = datetime.now(TIMEZONE).replace(tzinfo=None)
 
                     rejected_ids.add(
-                        stop.plan_stop_id
+                        stop.planStopId
                     )
 
                 else:
@@ -1361,7 +1416,7 @@ class RoutePlanService:
                     raise ValueError(
                         f"Unsupported stop status "
                         f"'{new_status}' for stop "
-                        f"{stop.plan_stop_id}"
+                        f"{stop.planStopId}"
                     )
 
             # =====================================================
@@ -1379,7 +1434,7 @@ class RoutePlanService:
                 await self.db.commit()
 
                 return {
-                    "plan_id": str(plan_id),
+                    "routePlanId": str(routePlanId),
 
                     "approved_stop_ids": sorted(
                         approved_ids
@@ -1403,7 +1458,7 @@ class RoutePlanService:
             active_stops = [
                 stop
                 for stop in stops
-                if stop.stop_status
+                if stop.stopStatus
                 != PlanStopStatus.REJECTED
             ]
 
@@ -1425,8 +1480,8 @@ class RoutePlanService:
             delete_stmt = (
                 delete(LtoPlanRouteSegment)
                 .where(
-                    LtoPlanRouteSegment.plan_id
-                    == plan_id
+                    LtoPlanRouteSegment.routePlanId
+                    == routePlanId
                 )
             )
 
@@ -1453,7 +1508,7 @@ class RoutePlanService:
                 # -------------------------------------------------
 
                 travel_mode = (
-                    from_stop.travel_mode
+                    from_stop.travelMode
                 )
 
                 route_finder = get_route_finder(
@@ -1470,18 +1525,18 @@ class RoutePlanService:
                         coordinates=[
                             {
                                 "lat": float(
-                                    from_stop.latitude
+                                    from_stop.planLatitude
                                 ),
                                 "lng": float(
-                                    from_stop.longitude
+                                    from_stop.planLongitude
                                 ),
                             },
                             {
                                 "lat": float(
-                                    to_stop.latitude
+                                    to_stop.planLatitude
                                 ),
                                 "lng": float(
-                                    to_stop.longitude
+                                    to_stop.planLongitude
                                 ),
                             },
                         ],
@@ -1500,9 +1555,9 @@ class RoutePlanService:
                     raise ValueError(
                         f"Unable to calculate route "
                         f"from stop "
-                        f"{from_stop.plan_stop_id} "
+                        f"{from_stop.planStopId} "
                         f"to stop "
-                        f"{to_stop.plan_stop_id}"
+                        f"{to_stop.planStopId}"
                     )
 
                 # -------------------------------------------------
@@ -1552,19 +1607,19 @@ class RoutePlanService:
                 segment_model = (
                     LtoPlanRouteSegment(
 
-                        plan_id=plan_id,
+                        routePlanId=routePlanId,
 
-                        sequence_no=index + 1,
+                        sequenceNo=index + 1,
 
-                        from_stop_id=(
-                            from_stop.plan_stop_id
+                        fromStopId=(
+                            from_stop.planStopId
                         ),
 
-                        to_stop_id=(
-                            to_stop.plan_stop_id
+                        toStopId=(
+                            to_stop.planStopId
                         ),
 
-                        travel_mode=travel_mode,
+                        travelMode=travel_mode,
 
                         distance_m=distance_m,
 
@@ -1601,7 +1656,7 @@ class RoutePlanService:
             # =====================================================
 
             return {
-                "plan_id": str(plan_id),
+                "routePlanId": str(routePlanId),
 
                 "approved_stop_ids": sorted(
                     approved_ids
@@ -1649,18 +1704,18 @@ class RoutePlanService:
 #                                                    
     async def approve_plan(
         self,
-        leader_id: int,
-        plan_id: UUID,
+        reviewBy: int,
+        routePlanId: int,
     ):
         """
         Approve the submitted plan at stop level.
 
         Rules:
             REJECTED stop
-                -> plan_status = REJECTED
+                -> planStatus = REJECTED
 
             Any other stop
-                -> plan_status = APPROVED
+                -> planStatus = APPROVED
 
         The plan may therefore contain both APPROVED
         and REJECTED stops.
@@ -1675,10 +1730,10 @@ class RoutePlanService:
             stmt = (
                 select(LtoPlanStop)
                 .where(
-                    LtoPlanStop.plan_id == plan_id,
+                    LtoPlanStop.routePlanId == routePlanId,
                 )
                 .order_by(
-                    LtoPlanStop.sequence_no
+                    LtoPlanStop.sequenceNo
                 )
             )
 
@@ -1688,14 +1743,14 @@ class RoutePlanService:
 
             if not stops:
                 raise ValueError(
-                    f"Plan {plan_id} not found "
+                    f"Plan {routePlanId} not found "
                 )
 
             # =====================================================
             # 2. Check current plan status
             # =====================================================
             current_plan_status = (
-                stops[0].plan_status
+                stops[0].planStatus
             )
 
             if (
@@ -1712,14 +1767,14 @@ class RoutePlanService:
             pending_stops = [
                 stop
                 for stop in stops
-                if stop.stop_status
+                if stop.stopStatus
                 == PlanStopStatus.PENDING
             ]
 
             if pending_stops:
 
                 pending_ids = [
-                    stop.plan_stop_id
+                    stop.planStopId
                     for stop in pending_stops
                 ]
 
@@ -1735,7 +1790,7 @@ class RoutePlanService:
             approved_count = 0
             rejected_count = 0
 
-            approved_at = datetime.utcnow()
+            reviewAt = datetime.now(TIMEZONE).replace(tzinfo=None)
 
             for stop in stops:
 
@@ -1744,11 +1799,11 @@ class RoutePlanService:
                 # -------------------------------------------------
 
                 if (
-                    stop.stop_status
+                    stop.stopStatus
                     == PlanStopStatus.REJECTED
                 ):
 
-                    stop.plan_status = (
+                    stop.planStatus = (
                         PlanStatus.REJECTED
                     )
 
@@ -1759,16 +1814,16 @@ class RoutePlanService:
                 # -------------------------------------------------
 
                 elif (
-                    stop.stop_status
+                    stop.stopStatus
                     == PlanStopStatus.APPROVED
                 ):
 
-                    stop.plan_status = (
+                    stop.planStatus = (
                         PlanStatus.APPROVED
                     )
 
-                    stop.checked_by = leader_id
-                    stop.approved_at = approved_at
+                    stop.reviewby = reviewBy
+                    stop.reviewedAt = reviewAt
 
                     approved_count += 1
 
@@ -1776,15 +1831,15 @@ class RoutePlanService:
 
                     raise ValueError(
                         f"Unsupported stop status "
-                        f"{stop.stop_status} for "
-                        f"stop {stop.plan_stop_id}."
+                        f"{stop.stopStatus} for "
+                        f"stop {stop.planStopId}."
                     )
 
                 # -------------------------------------------------
                 # Leader
                 # -------------------------------------------------
 
-                stop.checked_by = leader_id
+                stop.reviewby = reviewBy
 
             # =====================================================
             # 5. Flush
@@ -1803,8 +1858,8 @@ class RoutePlanService:
             # =====================================================
 
             return {
-                "plan_id": str(plan_id),
-                "lto_id": stops[0].lto_id,
+                "routePlanId": int(routePlanId),
+                "planBy": stops[0].planBy,
                 "total_stop_count": len(stops),
                 "approved_stop_count": approved_count,
                 "rejected_stop_count": rejected_count,
@@ -1823,7 +1878,7 @@ class RoutePlanService:
 #                                                           
     async def review_plans(
         self,
-        lto_ids: list[int],
+        Reviewers: list[int],
     ):
         """
         Return route-plan summaries for multiple LTOs.
@@ -1831,9 +1886,9 @@ class RoutePlanService:
         The leader can review multiple LTOs in one request.
         """
 
-        if not lto_ids:
+        if not Reviewers:
             raise ValueError(
-                "At least one LTO ID is required."
+                "At least one Reviewer is required."
             )
 
         # =====================================================
@@ -1843,12 +1898,12 @@ class RoutePlanService:
         stmt = (
             select(LtoPlanStop)
             .where(
-                LtoPlanStop.lto_id.in_(lto_ids)
+                LtoPlanStop.reviewby.in_(Reviewers)
             )
             .order_by(
-                LtoPlanStop.lto_id,
-                LtoPlanStop.plan_date.desc(),
-                LtoPlanStop.sequence_no,
+                LtoPlanStop.routePlanId,
+                LtoPlanStop.planDate.desc(),
+                LtoPlanStop.sequenceNo,
             )
         )
 
@@ -1870,15 +1925,15 @@ class RoutePlanService:
 
         for stop in stops:
 
-            plan_id = stop.plan_id
+            routePlanId = stop.routePlanId
 
-            if plan_id not in plans:
+            if routePlanId not in plans:
 
-                plans[plan_id] = {
-                    "plan_id": plan_id,
-                    "lto_id": stop.lto_id,
-                    "plan_date": stop.plan_date,
-                    "plan_status": stop.plan_status,
+                plans[routePlanId] = {
+                    "routePlanId": routePlanId,
+                    "lto_id": stop.planBy,
+                    "plan_date": stop.planDate,
+                    "plan_status": stop.planStatus,
 
                     # Stop statistics
                     "stop_count": 0,
@@ -1894,7 +1949,7 @@ class RoutePlanService:
                     "total_distance_m": 0.0,
                 }
 
-            plan = plans[plan_id]
+            plan = plans[routePlanId]
 
             # -------------------------------------------------
             # Stop count
@@ -1907,7 +1962,7 @@ class RoutePlanService:
             # -------------------------------------------------
 
             plan["total_visit_duration_sec"] += (
-                stop.visit_duration_sec or 0
+                stop.visitDuration_sec or 0
             )
 
             # -------------------------------------------------
@@ -1915,13 +1970,13 @@ class RoutePlanService:
             # -------------------------------------------------
 
             if (
-                stop.stop_status
+                stop.stopStatus
                 == PlanStopStatus.APPROVED
             ):
                 plan["approved_count"] += 1
 
             elif (
-                stop.stop_status
+                stop.stopStatus
                 == PlanStopStatus.REJECTED
             ):
                 plan["rejected_count"] += 1
@@ -1935,13 +1990,13 @@ class RoutePlanService:
         segment_stmt = (
             select(LtoPlanRouteSegment)
             .where(
-                LtoPlanRouteSegment.plan_id.in_(
+                LtoPlanRouteSegment.routePlanId.in_(
                     plan_ids
                 )
             )
             .order_by(
-                LtoPlanRouteSegment.plan_id,
-                LtoPlanRouteSegment.sequence_no,
+                LtoPlanRouteSegment.routePlanId,
+                LtoPlanRouteSegment.sequenceNo,
             )
         )
 
@@ -1958,7 +2013,7 @@ class RoutePlanService:
         for segment in segments:
 
             plan = plans.get(
-                segment.plan_id
+                segment.routePlanId
             )
 
             if plan is None:
@@ -1984,11 +2039,11 @@ class RoutePlanService:
             )
 
             # -------------------------------------------------
-            # Convert UUID to string for JSON
+            # 
             # -------------------------------------------------
 
-            plan["plan_id"] = str(
-                plan["plan_id"]
+            plan["routePlanId"] = int(
+                plan["routePlanId"]
             )
 
             # -------------------------------------------------
@@ -2033,7 +2088,7 @@ class RoutePlanService:
 #                                       |_|    
     async def get_plan_map(
         self,
-        plan_id: UUID,
+        routePlanId: int,
     ):
         """
         Return route map data for a plan.
@@ -2046,10 +2101,10 @@ class RoutePlanService:
         stop_stmt = (
             select(LtoPlanStop)
             .where(
-                LtoPlanStop.plan_id == plan_id
+                LtoPlanStop.routePlanId == routePlanId
             )
             .order_by(
-                LtoPlanStop.sequence_no
+                LtoPlanStop.sequenceNo
             )
         )
 
@@ -2062,7 +2117,7 @@ class RoutePlanService:
         if not stops:
 
             raise ValueError(
-                f"Plan {plan_id} not found."
+                f"Plan {routePlanId} not found."
             )
 
         # =====================================================
@@ -2071,10 +2126,10 @@ class RoutePlanService:
 
         segment_stmt = (
             select(
-                LtoPlanRouteSegment.sequence_no,
-                LtoPlanRouteSegment.from_stop_id,
-                LtoPlanRouteSegment.to_stop_id,
-                LtoPlanRouteSegment.travel_mode,
+                LtoPlanRouteSegment.sequenceNo,
+                LtoPlanRouteSegment.fromStopId,
+                LtoPlanRouteSegment.toStopId,
+                LtoPlanRouteSegment.travelMode,
                 LtoPlanRouteSegment.distance_m,
                 LtoPlanRouteSegment.duration_sec,
                 func.ST_AsGeoJSON(
@@ -2082,10 +2137,10 @@ class RoutePlanService:
                 ).label("geom")
             )
             .where(
-                LtoPlanRouteSegment.plan_id == plan_id
+                LtoPlanRouteSegment.routePlanId == routePlanId
             )
             .order_by(
-                LtoPlanRouteSegment.sequence_no
+                LtoPlanRouteSegment.sequenceNo
             )
         )
 
@@ -2104,17 +2159,17 @@ class RoutePlanService:
         for stop in stops:
 
             stop_data.append({
-                "plan_stop_id": stop.plan_stop_id,
-                "sequence_no": stop.sequence_no,
-                "selection_order": stop.selection_order,
-                "stop_type": stop.stop_type,
-                "contract_id": stop.contract_id,
-                "latitude": stop.latitude,
-                "longitude": stop.longitude,
-                "visit_duration_sec": stop.visit_duration_sec,
-                "stop_status": stop.stop_status,
-                "plan_status": stop.plan_status,
-                "checked_by": stop.checked_by,
+                "planStopId": stop.planStopId,
+                "sequenceNo": stop.sequenceNo,
+                "selectionOrder": stop.selectionOrder,
+                "stopType": stop.stopType,
+                "caseId": stop.caseId,
+                "latitude": stop.planLatitude,
+                "longitude": stop.planLongitude,
+                "visit_duration_sec": stop.visitDuration_sec,
+                "stopStatus": stop.stopStatus,
+                "planStatus": stop.planStatus,
+                "reviewBy": stop.reviewby,
             })
 
         # =====================================================
@@ -2124,10 +2179,10 @@ class RoutePlanService:
 
         segment_stmt = (
             select(
-                LtoPlanRouteSegment.sequence_no,
-                LtoPlanRouteSegment.from_stop_id,
-                LtoPlanRouteSegment.to_stop_id,
-                LtoPlanRouteSegment.travel_mode,
+                LtoPlanRouteSegment.sequenceNo,
+                LtoPlanRouteSegment.fromStopId,
+                LtoPlanRouteSegment.toStopId,
+                LtoPlanRouteSegment.travelMode,
                 LtoPlanRouteSegment.distance_m,
                 LtoPlanRouteSegment.duration_sec,
                 func.ST_AsGeoJSON(
@@ -2135,10 +2190,10 @@ class RoutePlanService:
                 ).label("geom")
             )
             .where(
-                LtoPlanRouteSegment.plan_id == plan_id
+                LtoPlanRouteSegment.routePlanId == routePlanId
             )
             .order_by(
-                LtoPlanRouteSegment.sequence_no
+                LtoPlanRouteSegment.sequenceNo
             )
         )
 
@@ -2153,10 +2208,10 @@ class RoutePlanService:
         # =====================================================
 
         return {
-            "plan_id": str(plan_id),
-            "lto_id": stops[0].lto_id,
-            "plan_date": stops[0].plan_date,
-            "plan_status": stops[0].plan_status,
+            "routePlanId": int(routePlanId),
+            "planBy": stops[0].planBy,
+            "planDate": stops[0].planDate,
+            "planStatus": stops[0].planStatus,
             "stops": stop_data,
             "segments": segments,
         }
@@ -2168,7 +2223,7 @@ class RoutePlanService:
 #                                                                  |_|    
     async def get_plan_stop(
         self,
-        plan_id: UUID,  
+        plan_id: int,  
         stop_id: int,
     ):
         """
@@ -2188,8 +2243,8 @@ class RoutePlanService:
         stop_stmt = (
             select(LtoPlanStop)
             .where(
-                LtoPlanStop.plan_id == plan_id,
-                LtoPlanStop.plan_stop_id == stop_id,
+                LtoPlanStop.routePlanId == plan_id,
+                LtoPlanStop.planStopId == stop_id,
             )
         )
 
@@ -2213,10 +2268,10 @@ class RoutePlanService:
 
         previous_stmt = (
             select(
-                LtoPlanRouteSegment.sequence_no,
-                LtoPlanRouteSegment.from_stop_id,
-                LtoPlanRouteSegment.to_stop_id,
-                LtoPlanRouteSegment.travel_mode,
+                LtoPlanRouteSegment.sequenceNo,
+                LtoPlanRouteSegment.fromStopId,
+                LtoPlanRouteSegment.toStopId,
+                LtoPlanRouteSegment.travelMode,
                 LtoPlanRouteSegment.distance_m,
                 LtoPlanRouteSegment.duration_sec,
                 func.ST_AsGeoJSON(
@@ -2224,8 +2279,8 @@ class RoutePlanService:
                 ).label("geom"),
             )
             .where(
-                LtoPlanRouteSegment.plan_id == plan_id,
-                LtoPlanRouteSegment.to_stop_id == stop_id,
+                LtoPlanRouteSegment.routePlanId == plan_id,
+                LtoPlanRouteSegment.toStopId == stop_id,
             )
         )
 
@@ -2245,10 +2300,10 @@ class RoutePlanService:
 
         next_stmt = (
             select(
-                LtoPlanRouteSegment.sequence_no,
-                LtoPlanRouteSegment.from_stop_id,
-                LtoPlanRouteSegment.to_stop_id,
-                LtoPlanRouteSegment.travel_mode,
+                LtoPlanRouteSegment.sequenceNo,
+                LtoPlanRouteSegment.fromStopId,
+                LtoPlanRouteSegment.toStopId,
+                LtoPlanRouteSegment.travelMode,
                 LtoPlanRouteSegment.distance_m,
                 LtoPlanRouteSegment.duration_sec,
                 func.ST_AsGeoJSON(
@@ -2256,8 +2311,8 @@ class RoutePlanService:
                 ).label("geom"),
             )
             .where(
-                LtoPlanRouteSegment.plan_id == plan_id,
-                LtoPlanRouteSegment.from_stop_id == stop_id,
+                LtoPlanRouteSegment.routePlanId == plan_id,
+                LtoPlanRouteSegment.fromStopId == stop_id,
             )
         )
 
@@ -2286,10 +2341,10 @@ class RoutePlanService:
                 )
 
             return {
-                "sequence_no": segment.sequence_no,
-                "from_stop_id": segment.from_stop_id,
-                "to_stop_id": segment.to_stop_id,
-                "travel_mode": segment.travel_mode,
+                "sequenceNo": segment.sequenceNo,
+                "fromStopId": segment.fromStopId,
+                "toStopId": segment.toStopId,
+                "travelMode": segment.travelMode,
                 "distance_m": float(
                     segment.distance_m or 0
                 ),
@@ -2307,23 +2362,23 @@ class RoutePlanService:
             "plan_id": str(plan_id),
 
             "stop": {
-                "plan_stop_id": stop.plan_stop_id,
-                "lto_id": stop.lto_id,
-                "sequence_no": stop.sequence_no,
-                "selection_order": stop.selection_order,
-                "stop_type": stop.stop_type,
-                "contract_id": stop.contract_id,
-                "latitude": float(stop.latitude),
-                "longitude": float(stop.longitude),
-                "home_location_status": (
-                    stop.home_location_status
+                "planStopId": stop.planStopId,
+                "planBy": stop.planBy,
+                "sequenceNo": stop.sequenceNo,
+                "selectionOrder": stop.selectionOrder,
+                "stopType": stop.stopType,
+                "caseId": stop.caseId,
+                "latitude": float(stop.planLatitude),
+                "longitude": float(stop.planLongitude),
+                "homeLocationStatus": (
+                    stop.homeLocationStatus
                 ),
-                "visit_duration_sec": (
-                    stop.visit_duration_sec or 0
+                "visitDuration_sec": (
+                    stop.visitDuration_sec or 0
                 ),
-                "stop_status": stop.stop_status,
-                "plan_status": stop.plan_status,
-                "checked_by": stop.checked_by,
+                "stopStatus": stop.stopStatus,
+                "planStatus": stop.planStatus,
+                "reviewBy": stop.reviewby,
             },
 
             "previous_segment": serialize_segment(

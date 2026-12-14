@@ -2,6 +2,7 @@ from datetime import datetime, date, time
 from zoneinfo import ZoneInfo
 from app.config import settings
 
+
 class RuntimeSettings:
 
     USE_FIXED_DATETIME: bool = False

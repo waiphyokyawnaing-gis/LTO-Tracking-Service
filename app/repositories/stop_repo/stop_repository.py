@@ -101,7 +101,7 @@ class StopRepository:
             .where(
                 LitDelayOfflineTracking.personTracked == personTracked,
                 LitDelayOfflineTracking.startTime >= startTime,
-                LitDelayOfflineTracking.endTime <= endTime,
+                LitDelayOfflineTracking.startTime <= endTime,
                 LitDelayOfflineTracking.status == StopStatus.CLOSED.value,
                 LitDelayOfflineTracking.eventType == "STOP"
             )
