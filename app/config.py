@@ -56,8 +56,8 @@ class Settings(BaseSettings):
 ###------------------------------------------------###
 
     # Operational Business Hours (24-hour format)
-    WORK_START_HOUR: int = 8    # 08:00 AM
-    WORK_END_HOUR: int = 24     # 06:00 PM cutoff #TESTING
+    WORK_START_HOUR: int = 6    # 05:00 AM I got tracking data from some lto at 6:00 AM
+    WORK_END_HOUR: int = 19     # 07:00 PM cutoff 
 
 
     # Monitor Thresholds

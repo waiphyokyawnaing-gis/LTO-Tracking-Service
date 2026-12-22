@@ -946,7 +946,7 @@ class StopDetectionService:
 
                     stop.suspiciousDetectionStatus = "DONE"
 
-                    stop.suspiciousDetectedAt = (
+                    stop.suspiciousDetectAt = (
                         datetime.now(TIMEZONE).replace(tzinfo=None)
                     )
 

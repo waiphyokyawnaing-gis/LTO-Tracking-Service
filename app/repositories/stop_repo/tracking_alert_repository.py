@@ -41,7 +41,7 @@ class TrackingAlertRepository:
     async def create_alert(
         self, personTracked: int,  eventType: str, status: str,
         startTime: datetime, duration_sec: int, lat: float, lon: float,
-        alertType: str, suspiciousDetectionStatus: str, suspiciousDetectedAt: datetime,
+        alertType: str, suspiciousDetectionStatus: str, suspiciousDetectAt: datetime,
     ) -> LitDelayOfflineTracking:
         alert = LitDelayOfflineTracking(
             personTracked=personTracked,
@@ -53,7 +53,7 @@ class TrackingAlertRepository:
             longitude=lon,
             alertType=alertType,
             suspiciousDetectionStatus=suspiciousDetectionStatus,
-            suspiciousDetectedAt =  suspiciousDetectedAt,     
+            suspiciousDetectAt =  suspiciousDetectAt,     
         )
         self.db.add(alert)
         return alert

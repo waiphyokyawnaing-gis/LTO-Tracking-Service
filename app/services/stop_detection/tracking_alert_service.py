@@ -121,6 +121,7 @@ class TrackingAlertService:
                 if level:
 
                     alert_type, severity = level
+                    
 
                     if not open_alert:
 
@@ -134,7 +135,7 @@ class TrackingAlertService:
                             lon=record.currentLongitude,
                             alertType=alert_type,
                             suspiciousDetectionStatus="PENDING",
-                            suspiciousDetectedAt=None,
+                            suspiciousDetectAt=now_mmt,
                         )
 
                         created_count += 1
@@ -184,7 +185,7 @@ class TrackingAlertService:
 
                     # Explicitly ensure the detection is pending.
                     open_alert.suspiciousDetectionStatus = "PENDING"
-                    open_alert.suspiciousDetectedAt = None
+                    open_alert.suspiciousDetectAt = now_mmt
 
                     await self.db.flush()
 
@@ -671,7 +672,7 @@ class TrackingAlertService:
 
         alert.suspiciousDetectionStatus = "DONE"
 
-        alert.suspiciousDetectedAt = (
+        alert.suspiciousDetectAt = (
             datetime.now(TIMEZONE).replace(tzinfo=None)
         )
 
@@ -698,7 +699,7 @@ class TrackingAlertService:
             "duration_sec": int(duration_sec),
             "feature_type": feature_type,
             "suspiciousDetectionStatus": "DONE",
-            "suspiciousDetectedAt": alert.suspiciousDetectedAt.isoformat(),
+            "suspiciousDetectAt": alert.suspiciousDetectAt.isoformat(),
             "detection_result": result,
         }
 

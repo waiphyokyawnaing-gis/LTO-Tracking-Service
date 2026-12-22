@@ -85,7 +85,7 @@ class LitDelayOfflineTracking(Base):
         server_default=text("'PENDING'"),
     )
 
-    suspiciousDetectedAt = mapped_column(
+    suspiciousDetectAt = mapped_column(
         DateTime(timezone=False),
         nullable=True,
     )
