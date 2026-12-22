@@ -18,10 +18,10 @@ class OSRMService:
 
     def __init__(self):
         self.profile = "driving"
-        self.trip_url = settings.OSRM_TRIP_URL.rstrip("/")
+        # self.trip_url = settings.OSRM_TRIP_URL.rstrip("/")
 <<<<<<< Updated upstream
 =======
-        # self.base_url = settings.OSRM_BASE_URL.rstrip("/")
+        self.base_url = settings.OSRM_BASE_URL.rstrip("/")
 >>>>>>> Stashed changes
         self._session: Optional[requests.Session] = None
 
