@@ -12,7 +12,6 @@ class Settings(BaseSettings):
     OSRM_CAR_URL: str
     OSRM_BICYCLE_URL: str
     OSRM_FOOT_URL: str
-    OSRM_TRIP_URL: str
     API_KEY: str
 
     # Timezone settings 
