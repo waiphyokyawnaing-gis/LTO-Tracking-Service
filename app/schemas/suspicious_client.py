@@ -1,7 +1,7 @@
 from datetime import date, datetime
-from typing import Any, Literal, Optional, Annotated, Union
+from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from app.core.constants import TravelMode
+from app.core.constants import TravelMode, SusipciousCulprit
 
 
 ReviewStatusType = Literal["PENDING", "UNDER_REVIEW", "CONFIRMED", "DISMISSED"]
@@ -98,6 +98,8 @@ class SuspiciousClientDetectRequest(BaseModel):
         default=None,
         description="Ordered [longitude, latitude] coordinate pairs (required for LINESTRING)",
     )
+
+    sourceFeature: Optional[SusipciousCulprit] = None
 
     # Optional override when travelMode is not stored in tbl_LitRoutePlanStops
     travelMode: Optional[TravelMode] = Field(

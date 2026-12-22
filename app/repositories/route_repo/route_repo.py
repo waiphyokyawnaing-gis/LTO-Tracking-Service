@@ -1,10 +1,12 @@
 from datetime import timedelta, time, datetime, date
 import json
-from sqlalchemy import select, func, or_
+from sqlalchemy import select, func, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
+import json
 from app.models.tracking_route import DailyRoute, CurrentRoute
 from app.core.constants import TrackingRouteStatus
 from app.models.tracking import TrackingHistory
+from app.utils.datetime import get_myanmar_day_range
 
 
 
@@ -207,13 +209,8 @@ class RouteRepository:
             replay_date: date
         ):
 
-            start_datetime = datetime.combine(
-                replay_date,
-                time.min
-            )
-
-            end_datetime = (
-                start_datetime + timedelta(days=1)
+            start_datetime, end_datetime = get_myanmar_day_range(
+                replay_date
             )
 
             stmt = (
@@ -287,16 +284,13 @@ class RouteRepository:
         person_tracked: int,
         replay_date: date,
     ) -> list[DailyRoute]:
-        start_datetime = datetime.combine(replay_date, time.min)
-        end_datetime = start_datetime + timedelta(days=1)
+
+        start_datetime, end_datetime = get_myanmar_day_range(
+            replay_date
+        )
 
         stmt = (
-            select(
-                DailyRoute,
-                func.ST_AsGeoJSON(
-                    func.ST_Multi(DailyRoute.route_geom)
-                ).label("route_geom_geojson"),
-            )
+            select(DailyRoute)
             .where(
                 DailyRoute.personTracked == person_tracked,
                 DailyRoute.routeStatus == "continuous",
@@ -313,13 +307,7 @@ class RouteRepository:
         )
 
         result = await self.db.execute(stmt)
-        rows = result.all()
 
-        routes: list[DailyRoute] = []
-        for route_record, geometry_json in rows:
-            route_record.route_geom = (
-                json.loads(geometry_json) if geometry_json else None
-            )
-            routes.append(route_record)
+        return list(result.scalars().all())
 
-        return routes
+    

@@ -16,7 +16,8 @@ from app.routers import (
     tracking_route,
     assign_contract,
     suspicious_client,
-    replay)
+    replay,
+    plan_vs_actual)
 from app.scheduler.scheduler import start_scheduler, scheduler
 from app.services.websocket_manager import ws_manager
 
@@ -51,6 +52,14 @@ openapi_tags = [
     {
         "name": "3. Route Replay API",
         "description": "Historical GPS route reconstruction, road-network matching, GPS point interpolation, and historical movement playback."
+    },
+    {
+    "name": "4. Stop Detection API",
+    "description": "Detects and analyzes field staff stopping activities using GPS tracking records, movement status, elapsed time, and spatial distance thresholds."
+    },
+    {
+    "name": "5. Tracking Offline/Alert Monitoring API",
+    "description": "APIs for monitoring, detecting, managing, and analyzing offline GPS tracking activities of field employees."
     }
 ]
 
@@ -151,6 +160,7 @@ app.include_router(field_visit.router)
 app.include_router(tracking_route.router)
 app.include_router(assign_contract.router)
 app.include_router(suspicious_client.router)
+app.include_router(plan_vs_actual.router)
 
 
 # Real-time Controller Map Dashboard WebSocket Connection

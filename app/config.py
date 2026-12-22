@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     OSRM_CAR_URL: str
     OSRM_BICYCLE_URL: str
     OSRM_FOOT_URL: str
+    OSRM_TRIP_URL: str
     API_KEY: str
 
     # Timezone settings 
@@ -22,38 +23,37 @@ class Settings(BaseSettings):
 ##### -------MOVEMENT CLASSIFICATION THRESHOLDS----------- ######
 #----------------------------------------------------------------
     # GPS quality thresholds
-    GPS_MAX_ACCURACY_M: int = 50
-    OFFLINE_SEC: int = 900
+    GPS_MAX_ACCURACY_M: int = 35
+    OFFLINE_SEC: int = 600               # 10 min (prevent long hidden gaps)
     TRACKING_NORMAL_INTERVAL_SEC: int = 120
     TRACKING_DELAY_SEC: int = 300
-    
 
     # Stationary
     STOP_MAX_SPEED_KMH: float = 3.0
-    STOP_MAX_DRIFT_METERS: float = 50.0
-    STOP_MIN_DURATION_SEC: int = 120  # Minimum duration to consider a stop
+    STOP_MAX_DRIFT_METERS: float = 30.0
+    STOP_MIN_DURATION_SEC: int = 120
 
     # Walking
     WALK_MAX_SPEED_KMH: float = 10.0
     WALK_MIN_DISTANCE_METERS: float = 20.0
-    WALK_MIN_DURATION_SEC: int = 60  # Minimum duration to consider walking
+    WALK_MIN_DURATION_SEC: int = 60
     WALK_MAX_REASONABLE_DISTANCE_METERS: int = 3000
 
     # URBAN MOVEMENT
     URBAN_MAX_SPEED_KMH: float = 40.0
     URBAN_MIN_DISTANCE_METERS: float = 50.0
-    URBAN_MIN_DURATION_SEC: int = 60  # Minimum duration to consider urban movement
+    URBAN_MIN_DURATION_SEC: int = 60
 
     # HIGHWAY MOVEMENT
     HIGHWAY_MAX_SPEED_KMH: float = 70.0
     HIGHWAY_MIN_DISTANCE_METERS: float = 100.0
-    HIGHWAY_MIN_DURATION_SEC: int = 60  # Minimum duration to consider road movement
+    HIGHWAY_MIN_DURATION_SEC: int = 60
 
     # FAST MOVEMENT
-    FAST_MAX_SPEED_KMH: float = 80.0
+    FAST_MAX_SPEED_KMH: float = 60.0
 
     # GPS JUMP
-    GPS_JUMP_SPEED_KMH: float = 80.0
+    GPS_JUMP_SPEED_KMH: float = 70.0
 ###------------------------------------------------###
 
     # Operational Business Hours (24-hour format)
@@ -71,15 +71,6 @@ class Settings(BaseSettings):
 
     MAX_WORKING_SEC: int = 8 * 60 * 60  # 8 hours in seconds
     COLLECTION_TIME_PER_CLIENT_SEC: float = 10.0 * 60  # 10 minutes average time spent per client in seconds
-
-    # Grid generation parameters
-    DEFAULT_RINGS_COUNT: int = 5
-    DEFAULT_POINTS_PER_RING: int = 24
-
-    API_KEY: str
-    
-    # Default alpha parameter for concave hull (adjust based on point density)
-    ALPHA_SHAPE_PARAM: float = 1.2
 
     DEFAULT_GPS_STOP_THRESHOLD_SEC: int = 120  # Minimum seconds to consider a stop
 
@@ -126,8 +117,10 @@ class Settings(BaseSettings):
     # OSRM payload count
     MAX_OSRM_WAYPOINTS: int = 80
 
+    MIN_SUSPICION_SCORE: float = 40.0   
 
-    
+
+    WATER_BODY_MAX_ROAD_DISTANCE_M: float = 20.0
     
 
     model_config = SettingsConfigDict(

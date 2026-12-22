@@ -18,20 +18,22 @@ class SuspiciousScoreModel:
     # 1. OSRM travel time score
     # =========================================================
     @staticmethod
-    def _score_osrm_travel_time(duration_sec: float) -> float:
+    def _score_osrm_travel_time(duration_sec: float, delay_time_sec: float) -> float:
         """
         Spatial Evidence (25 pts):
-        <= 1 min: 25 | >1-2 min: 18 | >2-3 min: 10 | >3-5 min: 5 | >5 min: 0
+        >= 5 min: 25 | <5-3 min: 18 | <3-0 min: 10 | =0 min: 5 | <0 min: 0
         """
-        if duration_sec <= 60:
-            return 25.0
-        if duration_sec <= 120:
-            return 18.0
-        if duration_sec <= 180:
-            return 10.0
-        if duration_sec <= 300:
+        extra_time_sec = delay_time_sec - (duration_sec * 1.5)
+
+        if extra_time_sec < 0:
+            return 0.0
+        if extra_time_sec == 0:
             return 5.0
-        return 0.0
+        if extra_time_sec <= 180:
+            return 10.0
+        if extra_time_sec <= 300:
+            return 18.0
+        return 25.0
 
     # =========================================================
     # 2. Distance score
@@ -122,10 +124,14 @@ class SuspiciousScoreModel:
     @staticmethod
     def _classify_suspicion_level(total_score: float) -> str:
         # Max total score = 90 (40 Spatial + 30 Behavioral + 20 Business)
-        if total_score >= 70:
+        if total_score >= 90:
             return "CRITICAL"
-        if total_score >= 50:
+        if total_score >= 75:
             return "HIGH"
-        if total_score >= 30:
+        if total_score >= 60:
             return "MEDIUM"
-        return "LOW"
+        if total_score >= 40:
+            return "LOW"
+        if total_score < 40:
+            return "Very LOW"
+        return "Very LOW"

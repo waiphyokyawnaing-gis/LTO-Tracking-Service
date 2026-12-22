@@ -25,7 +25,7 @@ class OsrmService:
     
             if mode in {TravelMode.CAR, TravelMode.MOTORCYCLE}:
                 return mode, 8.33, settings.OSRM_CAR_URL.rstrip("/"), "driving"   # ~30 km/h
-            if mode in {TravelMode.BIC}:
+            if mode in {TravelMode.BICYCLE}:
                 return mode, 4.17, settings.OSRM_BICYCLE_URL.rstrip("/"), "bike"  # ~15 km/h
     
             # Default: Walking / Foot (WLK, FOT, etc.)

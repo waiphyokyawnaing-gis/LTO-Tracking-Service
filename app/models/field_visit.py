@@ -22,12 +22,12 @@ class FieldVisit(Base):
     photoLatitude = Column(Float, nullable=True)
     photoLongitude = Column(Float, nullable=True)
     photoAccuracy = Column(Float, nullable=True)
-    photoTimestamp = Column(DateTime(timezone=True), nullable=True)
+    photoTimestamp = Column(DateTime(timezone=False), nullable=True)
 
     submitLatitude = Column(Float, nullable=False)
     submitLongitude = Column(Float, nullable=False)
     submitAccuracy = Column(Float, nullable=False)
-    submitTimestamp = Column(DateTime(timezone=True), nullable=False)
+    submitTimestamp = Column(DateTime(timezone=False), nullable=False)
 
     homePhotoDistance_m = Column(Float, nullable=True)
     homeSubmitDistance_m = Column(Float, nullable=True)
@@ -38,6 +38,7 @@ class FieldVisit(Base):
     movementStatus = Column(String)
     submissionStatus = Column(String)
     collectionStatus = Column(String, nullable=False)
+    url = Column(String, nullable=False)
 
     createdAt = Column(DateTime(timezone=False), nullable=False, index=True)
     updatedAt = Column(DateTime(timezone=False), 

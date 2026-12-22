@@ -3,17 +3,17 @@ from typing import Any
 from geoalchemy2.elements import WKTElement
 from inspect import isawaitable
 from datetime import datetime, timedelta, date, time
-from sqlalchemy import select
+from sqlalchemy import select, func
 from zoneinfo import ZoneInfo
 from pyproj import Geod
 import logging
 import asyncio
 import json
 
-
+from app.services.tracking_service.tracking_status import calculate_tracking_metrics
 from app.models.tracking import TrackingHistory
 from app.models.tracking_route import CurrentRoute
-from app.core.constants import TrackingRouteStatus
+from app.core.constants import TrackingRouteStatus, SusipciousCulprit
 from app.utils.curve_line_geometry import create_curved_linestring
 from app.config import settings
 from app.services.tracking_route.constant import JUMP_STATUSES
@@ -30,8 +30,8 @@ TIMEZONE = ZoneInfo(settings.TIMEZONE)
 GEOD = Geod(ellps="WGS84")
 
 class RouteHelper:
-    def __init__(self, db: AsyncSession):
-        self.db = db   
+    def __init__(self, db: AsyncSession, profile: str = "driving"):
+        self.db = db
         self.suspi_repo = SuspiciousRepository(db)
         self.osrm_service = OSRMService()
         self.suspi_service = SuspiciousClientDetectionService(db)
@@ -109,163 +109,6 @@ class RouteHelper:
             })
 
         return segments
-
-    # 3. Generate geometry with jump connectors
-    async def generate_continuous_geometry(
-        self,
-        points: list[TrackingHistory],
-    ) -> tuple[
-        list[tuple[float, float]],
-        float | None,
-        float | None,
-        str,
-    ]:
-
-        runs = []
-        current_run = []
-
-        for point in points:
-
-            status = (point.movement_status or "").upper()
-
-            if status in JUMP_STATUSES:
-
-                if current_run:
-                    runs.append(current_run)
-                    current_run = []
-
-                continue
-
-            if (
-                point.trackingLatitude is None
-                or point.trackingLongitude is None
-            ):
-                continue
-
-            current_run.append(point)
-
-        if current_run:
-            runs.append(current_run)
-
-        if not runs:
-            return [], None, None, "NO_VALID_POINTS"
-
-        merged_coordinates = []
-
-        total_distance_m = 0.0
-        total_duration_sec = 0.0
-
-        has_distance = False
-        has_duration = False
-
-        methods = []
-
-        previous_run_last_point = None
-
-        for run in runs:
-
-            run_coords = self.get_coordinates(run)
-
-            if not run_coords:
-                continue
-
-            # Connect the previous normal run to the next normal run.
-            # The jump GPS coordinates are never used.
-            if previous_run_last_point is not None:
-
-                connector = self.create_jump_connector(
-                    previous_point=previous_run_last_point,
-                    next_point=run[0],
-                    arc_ratio=0.15,
-                    curve_points=30,
-                )
-
-                if merged_coordinates and connector:
-                    merged_coordinates.extend(connector[1:])
-
-                _, _, connector_distance = GEOD.inv(
-                    previous_run_last_point.trackingLongitude,
-                    previous_run_last_point.trackingLatitude,
-                    run[0].trackingLongitude,
-                    run[0].trackingLatitude,
-                )
-
-                total_distance_m += connector_distance
-                has_distance = True
-
-            # Generate OSRM geometry for normal tracking points.
-            if len(run) >= 2:
-
-                (
-                    run_geometry,
-                    run_distance,
-                    run_duration,
-                    method,
-                ) = await self.generate_segment_geometry(
-                    points=run,
-                    category=TrackingRouteStatus.CONTINUOUS.value,
-                )
-
-                if run_distance is not None:
-                    total_distance_m += run_distance
-                    has_distance = True
-
-                if run_duration is not None:
-                    total_duration_sec += run_duration
-                    has_duration = True
-
-                methods.append(method)
-
-            else:
-                run_geometry = run_coords
-                methods.append("RAW_GPS_SINGLE_POINT")
-
-                # A single-point run has no OSRM route.
-                # Its distance is zero within this run.
-
-            if merged_coordinates:
-                if merged_coordinates[-1] == run_geometry[0]:
-                    merged_coordinates.extend(run_geometry[1:])
-                else:
-                    merged_coordinates.extend(run_geometry)
-            else:
-                merged_coordinates.extend(run_geometry)
-
-            previous_run_last_point = run[-1]
-
-        return (
-            merged_coordinates,
-            total_distance_m if has_distance else None,
-            total_duration_sec if has_duration else None,
-            "+".join(sorted(set(methods))),
-        )
-
-    # 4. Detect which CurrentRoute segments need updating
-    async def get_existing_current_routes(
-        self,
-        personTracked: int,
-        planDate: date,
-    ) -> list[CurrentRoute]:
-
-        start_datetime = datetime.combine(planDate, time.min)
-        end_datetime = start_datetime + timedelta(days=1)
-
-        stmt = (
-            select(CurrentRoute)
-            .where(
-                CurrentRoute.personTracked == personTracked,
-                CurrentRoute.startTime >= start_datetime,
-                CurrentRoute.startTime < end_datetime,
-                CurrentRoute.routeStatus
-                == TrackingRouteStatus.CONTINUOUS.value,
-            )
-            .order_by(CurrentRoute.startTime.asc())
-        )
-
-        result = await self.db.execute(stmt)
-
-        return list(result.scalars().all())
-
 
     def is_route_changed(
         self,
@@ -382,10 +225,10 @@ class RouteHelper:
     def _extract_osrm_payload(
         self,
         route_result: dict[str, Any]
-    ) -> tuple[list[tuple[float, float]], float | None, float | None]:
+    ) -> tuple[dict[str, Any], list[tuple[float, float]], float | None, float | None]:
         """
-        Normalize different OSRMService response formats into:
-        (coordinates[(lon, lat)], distance_m, duration_sec)
+        Normalize OSRMService response formats into:
+        (geojson_geometry_dict, flat_coords_for_metrics, distance_m, duration_sec)
         """
         if not isinstance(route_result, dict):
             raise ValueError(f"Unexpected OSRM response type: {type(route_result)}")
@@ -397,9 +240,11 @@ class RouteHelper:
             primary = route_result["matchings"][0]
 
         geometry = primary.get("geometry")
+        geom_type = "LineString"
         raw_coords: list[Any] = []
 
         if isinstance(geometry, dict):
+            geom_type = geometry.get("type", "LineString")
             raw_coords = geometry.get("coordinates", [])
         elif isinstance(geometry, list):
             raw_coords = geometry
@@ -407,24 +252,38 @@ class RouteHelper:
             stripped = geometry.strip()
             if stripped.startswith("{") or stripped.startswith("["):
                 parsed = json.loads(stripped)
-                raw_coords = (
-                    parsed.get("coordinates", [])
-                    if isinstance(parsed, dict)
-                    else parsed
-                )
+                if isinstance(parsed, dict):
+                    geom_type = parsed.get("type", "LineString")
+                    raw_coords = parsed.get("coordinates", [])
+                else:
+                    raw_coords = parsed
             elif stripped:
                 raw_coords = self._decode_polyline(stripped)
 
-        if len(raw_coords) < 2:
-            raise ValueError(
-                f"OSRM returned fewer than 2 coordinates (got {len(raw_coords)}). "
-                f"Response keys: {list(primary.keys())}"
-            )
+        if geom_type == "MultiLineString":
+            clean_lines = [
+                [(float(pt[0]), float(pt[1])) for pt in line if len(pt) >= 2]
+                for line in raw_coords
+                if len(line) >= 2
+            ]
+            clean_lines = [line for line in clean_lines if len(line) >= 2]
+            if not clean_lines:
+                raise ValueError(f"OSRM MultiLineString is empty. Keys: {list(primary.keys())}")
 
-        coordinates = [
-            (float(coord[0]), float(coord[1]))
-            for coord in raw_coords
-        ]
+            geom_dict = {"type": "MultiLineString", "coordinates": clean_lines}
+            flat_coords = [pt for line in clean_lines for pt in line]
+        else:
+            flat_coords = [
+                (float(coord[0]), float(coord[1]))
+                for coord in raw_coords
+                if len(coord) >= 2
+            ]
+            if len(flat_coords) < 2:
+                raise ValueError(
+                    f"OSRM returned fewer than 2 coordinates (got {len(flat_coords)}). "
+                    f"Response keys: {list(primary.keys())}"
+                )
+            geom_dict = {"type": "LineString", "coordinates": flat_coords}
 
         distance_m = primary.get("distance_m")
         if distance_m is None:
@@ -435,7 +294,8 @@ class RouteHelper:
             duration_sec = primary.get("duration")
 
         return (
-            coordinates,
+            geom_dict,
+            flat_coords,
             float(distance_m) if distance_m is not None else None,
             float(duration_sec) if duration_sec is not None else None,
         )
@@ -462,95 +322,583 @@ class RouteHelper:
 
         return chunks
 
-    async def generate_segment_geometry(
+    # ---------------------------------------------------------
+    # Helper: Filter Jump points & re-verify with calculate_tracking_metrics
+    # ---------------------------------------------------------
+    @staticmethod
+    def _filter_valid_points_with_metrics(
+        points: list[TrackingHistory],
+    ) -> list[TrackingHistory]:
+        """
+        1. Skip points whose existing movement_status is in JUMP_STATUSES
+           or whose coordinates are missing.
+        2. Recalculate metrics sequentially using calculate_tracking_metrics()
+           and drop any point newly classified as a jump.
+        """
+        valid_points: list[TrackingHistory] = []
+        previous_point_dict: dict[str, Any] | None = None
+
+        for point in points:
+            if (
+                point.trackingLatitude is None
+                or point.trackingLongitude is None
+            ):
+                continue
+
+            existing_status = (point.movement_status or "").upper()
+            if existing_status in JUMP_STATUSES:
+                continue
+
+            current_point_dict = {
+                "trackingLatitude": float(point.trackingLatitude),
+                "trackingLongitude": float(point.trackingLongitude),
+                "dtTracked": point.dtTracked,
+                "trackingAccuracy": point.trackingAccuracy,
+                "trackingPointType": point.trackingPointType or "TRACKING",
+            }
+
+            metrics = calculate_tracking_metrics(
+                previous_point_dict,
+                current_point_dict,
+            )
+
+            recalculated_status = (metrics.get("movement_status") or "").upper()
+            if recalculated_status in JUMP_STATUSES:
+                # Jump point ဖြစ်နေရင် previous_point_dict ကို update မလုပ်ဘဲ skip မယ်
+                continue
+
+            valid_points.append(point)
+            previous_point_dict = current_point_dict
+
+        return valid_points
+
+    # ---------------------------------------------------------
+    # New Helper: Split points into CONTINUOUS and JUMP segments
+    # based on existing status + calculate_tracking_metrics()
+    # ---------------------------------------------------------
+    # def split_segments_with_status(
+    #     self,
+    #     points: list[TrackingHistory],
+    # ) -> list[dict[str, Any]]:
+    #     """
+    #     Example: anchor, A(J), B(N), C(J), D(J), E(N), F(N)
+    #     ->
+    #     1. [anchor, A] -> JUMP
+    #     2. [A, B]      -> CONTINUOUS
+    #     3. [B, C]      -> JUMP
+    #     4. [C, D]      -> JUMP
+    #     5. [D, E, F]   -> CONTINUOUS
+    #     """
+    #     # Coordinates မပါတဲ့ point တွေကိုပဲ အရင်ဖယ်မယ်
+    #     valid_coords_points = [
+    #         p for p in points
+    #         if p.trackingLatitude is not None and p.trackingLongitude is not None
+    #     ]
+
+    #     if len(valid_coords_points) < 2:
+    #         return []
+
+    #     max_distance = settings.MAX_ROUTE_DISTANCE_KM * 5000
+    #     segments: list[dict[str, Any]] = []
+
+    #     current_points: list[TrackingHistory] = [valid_coords_points[0]]
+    #     current_distance = 0.0
+
+    #     def _to_point_dict(p: TrackingHistory) -> dict[str, Any]:
+    #         return {
+    #             "trackingLatitude": float(p.trackingLatitude),
+    #             "trackingLongitude": float(p.trackingLongitude),
+    #             "dtTracked": p.dtTracked,
+    #             "trackingAccuracy": p.trackingAccuracy,
+    #             "trackingPointType": p.trackingPointType or "TRACKING",
+    #         }
+
+    #     previous_point_dict = _to_point_dict(valid_coords_points[0])
+
+    #     for point in valid_coords_points[1:]:
+    #         current_point_dict = _to_point_dict(point)
+
+    #         existing_status = (point.movement_status or "").upper()
+    #         metrics = calculate_tracking_metrics(
+    #             previous_point_dict,
+    #             current_point_dict,
+    #         )
+    #         recalculated_status = (metrics.get("movement_status") or "").upper()
+
+    #         is_jump = (
+    #             existing_status in JUMP_STATUSES
+    #             or recalculated_status in JUMP_STATUSES
+    #         )
+
+    #         edge_distance = float(
+    #             metrics.get("distance_m")
+    #             or point.distance_m
+    #             or 0.0
+    #         )
+
+    #         if is_jump:
+    #             # အရင်က စုထားတဲ့ CONTINUOUS segment ရှိရင် အရင် flush လုပ်မယ်
+    #             if len(current_points) >= 2:
+    #                 segments.append({
+    #                     "status": TrackingRouteStatus.CONTINUOUS.value,
+    #                     "points": current_points,
+    #                 })
+
+    #             prev_point = current_points[-1]
+    #             # JUMP edge တစ်ခုချင်းစီကို သီးသန့် JUMP segment အနေနဲ့ ထည့်မယ် (prev -> point)
+    #             segments.append({
+    #                 "status": TrackingRouteStatus.JUMP.value,
+    #                 "previous_point": prev_point,
+    #                 "last_jump_point": point,
+    #                 "points": [prev_point, point],
+    #             })
+
+    #             # နောက် edge (point -> next) အတွက် continuity မပျက်အောင် ဒီ point ကနေ ပြန်စမယ်
+    #             current_points = [point]
+    #             current_distance = 0.0
+    #         else:
+    #             if (
+    #                 current_distance + edge_distance > max_distance
+    #                 and len(current_points) >= 2
+    #             ):
+    #                 segments.append({
+    #                     "status": TrackingRouteStatus.CONTINUOUS.value,
+    #                     "points": current_points,
+    #                 })
+    #                 current_points = [current_points[-1], point]
+    #                 current_distance = edge_distance
+    #             else:
+    #                 current_points.append(point)
+    #                 current_distance += edge_distance
+
+    #         previous_point_dict = current_point_dict
+
+    #     # နောက်ဆုံးကျန်တဲ့ CONTINUOUS segment ကို ထည့်မယ်
+    #     if len(current_points) >= 2:
+    #         segments.append({
+    #             "status": TrackingRouteStatus.CONTINUOUS.value,
+    #             "points": current_points,
+    #         })
+
+    #     return segments
+    def split_segments_with_status(
         self,
         points: list[TrackingHistory],
-        category: str | None = None
+    ) -> list[dict[str, Any]]:
+        """
+        A(Normal), B(Jump), C(Normal) ->
+        B(Jump) ကို ဖယ်ထုတ်ပြီး [A, C] ကို CONTINUOUS segment အဖြစ် တိုက်ရိုက် ဆက်ပေးပါသည်။
+        """
+        valid_coords_points = [
+            p for p in points
+            if p.trackingLatitude is not None and p.trackingLongitude is not None
+        ]
+
+        if len(valid_coords_points) < 2:
+            return []
+
+        max_distance = settings.MAX_ROUTE_DISTANCE_KM * 1000
+        segments: list[dict[str, Any]] = []
+
+        current_points: list[TrackingHistory] = []
+        current_distance = 0.0
+
+        def _to_point_dict(p: TrackingHistory) -> dict[str, Any]:
+            return {
+                "trackingLatitude": float(p.trackingLatitude),
+                "trackingLongitude": float(p.trackingLongitude),
+                "dtTracked": p.dtTracked,
+                "trackingAccuracy": p.trackingAccuracy,
+                "trackingPointType": p.trackingPointType or "TRACKING",
+            }
+
+        previous_point_dict: dict[str, Any] | None = None
+
+        for point in valid_coords_points:
+            existing_status = (point.movement_status or "").upper()
+            is_existing_jump = existing_status in JUMP_STATUSES
+
+            # 1. ပထမဆုံး Normal point ကို စရှာမယ်
+            if previous_point_dict is None:
+                if is_existing_jump:
+                    # အစဆုံး point က Jump ဖြစ်နေရင် skip မယ်
+                    continue
+                current_points = [point]
+                previous_point_dict = _to_point_dict(point)
+                continue
+
+            current_point_dict = _to_point_dict(point)
+            metrics = calculate_tracking_metrics(
+                previous_point_dict,
+                current_point_dict,
+            )
+            recalculated_status = (metrics.get("movement_status") or "").upper()
+
+            is_jump = (
+                is_existing_jump
+                or recalculated_status in JUMP_STATUSES
+            )
+
+            if is_jump:
+                # 1. A(last normal) -> B(jump) ကို JUMP (curve line) အနေနဲ့ သိမ်းဖို့ ထည့်ပေးမယ်
+                if current_points:
+                    prev_point = current_points[-1]
+                    segments.append({
+                        "status": TrackingRouteStatus.JUMP.value,
+                        "previous_point": prev_point,
+                        "last_jump_point": point,
+                        "points": [prev_point, point],
+                    })
+
+                # 2. B(Jump) ကို current_points ထဲ မထည့်ဘဲ၊ previous_point_dict ကိုလည်း update မလုပ်ဘဲ ဆက်သွားမယ်
+                # ဒါမှ နောက် C(Normal) ရောက်ရင် A -> C ကို CONTINUOUS အဖြစ် တိုက်ရိုက် ဆက်သွားမယ်
+                continue
+
+            edge_distance = float(
+                metrics.get("distance_m")
+                or point.distance_m
+                or 0.0
+            )
+
+            if (
+                current_distance + edge_distance > max_distance
+                and len(current_points) >= 2
+            ):
+                segments.append({
+                    "status": TrackingRouteStatus.CONTINUOUS.value,
+                    "points": current_points,
+                })
+                current_points = [current_points[-1], point]
+                current_distance = edge_distance
+            else:
+                current_points.append(point)
+                current_distance += edge_distance
+
+            previous_point_dict = current_point_dict
+
+        # နောက်ဆုံးကျန်တဲ့ CONTINUOUS segment ကို ထည့်မယ်
+        if len(current_points) >= 2:
+            segments.append({
+                "status": TrackingRouteStatus.CONTINUOUS.value,
+                "points": current_points,
+            })
+
+        return segments
+
+    # ---------------------------------------------------------
+    # Helper: Fetch last (lon, lat) of the previous saved CurrentRoute in DB
+    # ---------------------------------------------------------
+    async def get_previous_route_end_coord(
+        self,
+        personTracked: int,
+        planDate: date,
+        before_time: datetime,
+        # route_status: str = TrackingRouteStatus.CONTINUOUS.value,
+    ) -> tuple[float, float] | None:
+        start_datetime = datetime.combine(planDate, time.min)
+
+        stmt = (
+            select(
+                func.ST_AsGeoJSON(CurrentRoute.route_geom).label("route_geojson")
+            )
+            .where(
+                CurrentRoute.personTracked == personTracked,
+                # CurrentRoute.routeStatus == route_status,
+                CurrentRoute.startTime >= start_datetime,
+                CurrentRoute.startTime < before_time,
+            )
+            .order_by(CurrentRoute.endTime.desc(), CurrentRoute.routeId.desc())
+            .limit(1)
+        )
+
+        result = await self.db.execute(stmt)
+        geojson_str = result.scalar_one_or_none()
+        if not geojson_str:
+            return None
+
+        geom = json.loads(geojson_str)
+        geom_type = geom.get("type")
+        coords = geom.get("coordinates") or []
+        if not coords:
+            return None
+
+        if geom_type == "MultiLineString":
+            last_coord = coords[-1][-1]
+        else:
+            last_coord = coords[-1]
+        return (float(last_coord[0]), float(last_coord[1]))
+
+    # ---------------------------------------------------------
+    # 3. Generate continuous geometry (Skip if all/almost all points are JUMP)
+    # ---------------------------------------------------------
+    async def generate_continuous_geometry(
+        self,
+        points: list[TrackingHistory],
+        previous_route_end_coord: tuple[float, float] | None = None,
     ) -> tuple[
+        dict[str, Any] | None,
         list[tuple[float, float]],
         float | None,
         float | None,
-        str
+        str,
     ]:
-        raw_coordinates = self.get_coordinates(
-            points,
-            deduplicate_consecutive=True
-        )
-        category_label = (category or TrackingRouteStatus.CONTINUOUS.value).upper()
+        valid_points = [
+            p for p in points
+            if p.trackingLatitude is not None and p.trackingLongitude is not None
+        ]
 
-        if len(raw_coordinates) < 2:
-            fallback_coords = self.get_coordinates(
-                points,
-                deduplicate_consecutive=False
+        if len(valid_points) < 2:
+            logger.info(
+                "Skipping continuous route: insufficient valid points (raw=%d, clean=%d)",
+                len(points),
+                len(valid_points),
             )
-            return (
-                fallback_coords,
-                0.0,
-                0.0,
-                "STATIONARY_OR_INSUFFICIENT"
+            return None, [], None, None, "SKIPPED_ALL_JUMP_OR_INSUFFICIENT"
+
+        return await self.generate_segment_geometry(
+            points=valid_points,
+            category=TrackingRouteStatus.CONTINUOUS.value,
+            previous_route_end_coord=previous_route_end_coord,
+            skip_filter=True,
+        )
+    # ---------------------------------------------------------
+    # 7. Generate segment geometry using Hybrid OSRM + Fixed Start Point
+    # ---------------------------------------------------------
+    async def generate_segment_geometry(
+        self,
+        points: list[TrackingHistory],
+        category: str | None = None,
+        previous_route_end_coord: tuple[float, float] | None = None,
+        skip_filter: bool = False,
+    ) -> tuple[
+        dict[str, Any] | None,
+        list[tuple[float, float]],
+        float | None,
+        float | None,
+        str,
+    ]:
+        category_label = (
+            category or TrackingRouteStatus.CONTINUOUS.value
+        ).upper()
+
+        clean_points = (
+            points
+            if skip_filter
+            else self._filter_valid_points_with_metrics(points)
+        )
+
+        coordinates: list[tuple[float, float]] = []
+        accuracies: list[float | None] = []
+        timestamps: list[int] = []
+
+        if previous_route_end_coord is not None:
+            coordinates.append((
+                float(previous_route_end_coord[0]),
+                float(previous_route_end_coord[1]),
+            ))
+            accuracies.append(None)
+            timestamps.append(
+                int(clean_points[0].dtTracked.timestamp()) if clean_points else 0
             )
+
+        for point in clean_points:
+            coord = (
+                float(point.trackingLongitude),
+                float(point.trackingLatitude),
+            )
+            if coordinates and coordinates[-1] == coord:
+                continue
+            coordinates.append(coord)
+            accuracies.append(point.trackingAccuracy)
+            timestamps.append(int(point.dtTracked.timestamp()))
+
+        if len(coordinates) < 2:
+            return None, coordinates, 0.0, 0.0, "STATIONARY_OR_INSUFFICIENT"
+
+        # 2-point segment ဖြစ်ပြီး အကွာအဝေး 1 km ထက်ကျော်နေရင် skip လုပ်မယ်
+        if len(coordinates) == 2:
+            _, _, straight_dist = GEOD.inv(
+                coordinates[0][0], coordinates[0][1],
+                coordinates[1][0], coordinates[1][1],
+            )
+            if straight_dist > 1000.0:
+                logger.info(
+                    "Skipping 2-point long gap route: straight_dist=%.1fm",
+                    straight_dist,
+                )
+                return None, coordinates, 0.0, 0.0, "RAW_GPS_FALLBACK"
 
         try:
-            chunks = self._chunk_waypoints(raw_coordinates)
-            merged_coordinates: list[tuple[float, float]] = []
-            total_distance_m = 0.0
-            total_duration_sec = 0.0
-            has_distance = False
-            has_duration = False
-            method = "OSRM"
+            if previous_route_end_coord is not None and len(coordinates) >= 3:
+                route_coords = coordinates[1:]
+                route_accs = accuracies[1:]
+                route_ts = timestamps[1:]
+            else:
+                route_coords = coordinates
+                route_accs = accuracies
+                route_ts = timestamps
 
-            for chunk in chunks:
-                route_result = await asyncio.to_thread(
-                    self.osrm_service.simple_route,
-                    chunk,
-                )
-                if isawaitable(route_result):
-                    route_result = await route_result
-
-                (
-                    chunk_coords,
-                    chunk_distance_m,
-                    chunk_duration_sec
-                ) = self._extract_osrm_payload(route_result)
-
-                if isinstance(route_result, dict) and route_result.get("method"):
-                    method = route_result["method"]
-
-                if merged_coordinates and merged_coordinates[-1] == chunk_coords[0]:
-                    merged_coordinates.extend(chunk_coords[1:])
-                else:
-                    merged_coordinates.extend(chunk_coords)
-
-                if chunk_distance_m is not None:
-                    total_distance_m += chunk_distance_m
-                    has_distance = True
-
-                if chunk_duration_sec is not None:
-                    total_duration_sec += chunk_duration_sec
-                    has_duration = True
-
-            return (
-                merged_coordinates,
-                total_distance_m if has_distance else None,
-                total_duration_sec if has_duration else None,
-                method
+            # simple_route အစား find_hybrid_route ကို ပြန်သုံးပါ
+            route_result = await asyncio.to_thread(
+                self.osrm_service.find_hybrid_route,
+                coordinates=route_coords,
+                chunk_size=30,
+                accuracies=route_accs,
+                timestamps=route_ts,
             )
+            if isawaitable(route_result):
+                route_result = await route_result
+
+            geom_dict, flat_coords, total_distance_m, total_duration_sec = (
+                self._extract_osrm_payload(route_result)
+            )
+
+            method = (
+                route_result.get("method", "hybrid_anchor_match")
+                if isinstance(route_result, dict)
+                else "hybrid_anchor_match"
+            )
+
+            return geom_dict, flat_coords, total_distance_m, total_duration_sec, method
 
         except Exception as exc:
             logger.exception(
-                "OSRM route generation failed; falling back to raw GPS. "
+                "OSRM hybrid route generation failed; falling back to raw GPS. "
                 "Category=%s, Waypoints=%d, Error=%s",
                 category_label,
-                len(raw_coordinates),
-                exc
+                len(coordinates),
+                exc,
+            )
+            return None, coordinates, None, None, "RAW_GPS_FALLBACK"
+
+    # 2b. Extract consecutive jump blocks paired with the preceding normal point
+    async def extract_jump_segments(
+        self,
+        points: list[TrackingHistory],
+    ) -> list[dict[str, Any]]:
+        """
+        Find every jump point or consecutive run of jump points and pair the
+        preceding normal point with the last point in that jump run.
+        """
+        if len(points) < 2:
+            return []
+
+        jump_segments: list[dict[str, Any]] = []
+        last_normal_point: TrackingHistory | None = None
+        current_jump_run: list[TrackingHistory] = []
+
+        def _flush_jump_run() -> None:
+            if not current_jump_run or last_normal_point is None:
+                current_jump_run.clear()
+                return
+
+            last_jump_point = current_jump_run[-1]
+
+            if (
+                last_normal_point.trackingLatitude is not None
+                and last_normal_point.trackingLongitude is not None
+                and last_jump_point.trackingLatitude is not None
+                and last_jump_point.trackingLongitude is not None
+            ):
+                jump_segments.append({
+                    "previous_point": last_normal_point,
+                    "last_jump_point": last_jump_point,
+                    "jump_points": list(current_jump_run),
+                    "points": [last_normal_point, *current_jump_run],
+                })
+
+            current_jump_run.clear()
+
+        for point in points:
+            status = (point.movement_status or "").upper()
+
+            if status in JUMP_STATUSES:
+                if (
+                    point.trackingLatitude is not None
+                    and point.trackingLongitude is not None
+                ):
+                    current_jump_run.append(point)
+                continue
+
+            if current_jump_run:
+                _flush_jump_run()
+
+            if (
+                point.trackingLatitude is not None
+                and point.trackingLongitude is not None
+            ):
+                last_normal_point = point
+
+        if current_jump_run:
+            _flush_jump_run()
+
+        return jump_segments
+
+    # 3b. Generate curved geometry connecting normal point -> last jump point
+    async def generate_jump_geometry(
+        self,
+        previous_point: TrackingHistory,
+        last_jump_point: TrackingHistory,
+        arc_ratio: float = 0.15,
+        curve_points: int = 30,
+    ) -> tuple[list[tuple[float, float]], float | None, str]:
+        _, _, distance_m = GEOD.inv(
+            previous_point.trackingLongitude,
+            previous_point.trackingLatitude,
+            last_jump_point.trackingLongitude,
+            last_jump_point.trackingLatitude,
+        )
+
+        if distance_m < 0.01:
+            return (
+                [
+                    (
+                        float(previous_point.trackingLongitude),
+                        float(previous_point.trackingLatitude),
+                    ),
+                    (
+                        float(last_jump_point.trackingLongitude),
+                        float(last_jump_point.trackingLatitude),
+                    ),
+                ],
+                0.0,
+                "JUMP_TOO_CLOSE",
             )
 
-            return (
-                raw_coordinates,
-                None,
-                None,
-                "RAW_GPS_FALLBACK"
+        coordinates = await self.create_jump_connector(
+            previous_point=previous_point,
+            next_point=last_jump_point,
+            arc_ratio=arc_ratio,
+            curve_points=curve_points,
+        )
+
+        return coordinates, float(distance_m), "CURVED_JUMP_CONNECTOR"
+
+    # 4. Detect which CurrentRoute segments need updating (supports CONTINUOUS & JUMP)
+    async def get_existing_current_routes(
+        self,
+        personTracked: int,
+        planDate: date,
+        route_status: str = TrackingRouteStatus.CONTINUOUS.value,
+    ) -> list[CurrentRoute]:
+
+        start_datetime = datetime.combine(planDate, time.min)
+        end_datetime = start_datetime + timedelta(days=1)
+
+        stmt = (
+            select(CurrentRoute)
+            .where(
+                CurrentRoute.personTracked == personTracked,
+                CurrentRoute.startTime >= start_datetime,
+                CurrentRoute.startTime < end_datetime,
+                CurrentRoute.routeStatus == route_status,
             )
+            .order_by(CurrentRoute.startTime.asc())
+        )
+
+        result = await self.db.execute(stmt)
+
+        return list(result.scalars().all())
     
     # 8. Suspiciour Client detection around route segment base on delay duration 
     async def _run_suspicious_client_detection(
@@ -574,6 +922,7 @@ class RouteHelper:
                     feature_type="LINESTRING",
                     coordinates=[[lon, lat] for lon, lat in coordinates],
                     delay_time=float(delay_time_sec),
+                    sourceFeature= SusipciousCulprit.CONTINUOUS_ROUTE,
                     travelMode= travelMode,
                 )
     

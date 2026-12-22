@@ -170,6 +170,17 @@ class TravelUnit(str, Enum):
     DISTANCE = "meters" 
     DURATION = "seconds"
 
+# ==============================================
+# Suspicious Culprit
+# ==============================================
+class SusipciousCulprit(str, Enum):
+    CONTINUOUS_ROUTE = "CTR"
+    OFFLINE_ROUTE = "OFR"
+    OFFLINE_POINT = "OFP"
+    STOP_POINT = "STP"
+    submission = "SUB"
+    geotag = "PTP"
+
     @property
     def label(self) -> str:
         return self.name.replace("_", " ").title()

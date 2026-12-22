@@ -49,7 +49,8 @@ The API calculates and assigns a `movement_status` to each tracking point based 
 Designed to support real-time LTO staff movement monitoring, GPS data quality assessment, and tracking behavior analysis.
               """)
 async def update_tracking(db: AsyncSession = Depends(get_db), data: BatchLocationUpdateSchema = None ):
-    await TrackingService.process_location_updates(db, data)
+    service = TrackingService(db)
+    await service.process_location_updates(data)
     return {"status": "success", "processed_points": len(data.points)}
 
 @router.get("/current", response_model=List[CurrentLocationResponse],
@@ -103,136 +104,66 @@ async def get_lto_current_location(personTracked: int, db: AsyncSession = Depend
 
 
 @router.get(
-    "/live-route/{personTracked}/{target_date}",
+    "/{personTracked}",
     response_model=LiveRouteResponse,
     dependencies=[Depends(verify_api_key)],
     summary="Get Live Tracking Route For Individual Tracked Employee",
     description="""
     ### Get Live Tracking Route for Individual Tracked Employee API
 
-Retrieves the latest generated tracking route and pending GPS tracking points for a specific field staff member based on `personTracked` and the target `planDate`.
+Retrieves the latest generated tracking route and pending GPS tracking points for a specific field staff member based on `personTracked` and the target `target_date`.
 
 **Route Generation Workflow:**
 
-- The backend automatically generates tracking routes on a 15-minute schedule.
+- The backend automatically generates tracking routes on a 20-minute schedule.
 - The API returns the most recently generated route, including route geometry, total distance, actual moving time, average speed, and tracking point count.
-- It also returns newly received tracking points that have not yet been included in the latest generated route.
-
-**Frontend Live Route Handling:**
-
-Since route generation runs every 15 minutes, tracking points received during the latest 15-minute interval may not yet be included in the generated route.
-
-The frontend can use the returned pending tracking points and `osrm_coordinates` to request route matching or route generation through the OSRM service and temporarily display the latest movement on the map.
+- It also returns newly received tracking points merged with the latest generated route.
 
 **Response Components:**
 
-- `Route`: Latest generated route information and GeoJSON route geometry.
-- `osrm_coordinates`: Coordinate data provided for frontend OSRM route processing.
-
-Designed to provide near-real-time field staff route visualization by combining scheduled backend route generation with frontend processing of recent tracking data.
+- `summary`: Aggregated distance, duration, average speed, offline alerts, and visit summary.
+- `layers`: Map layers including `route`, `tracking_current`, `open_offline`, and `submit_locations`.
     """,
 )
-async def get_live_route(
-    personTracked: int = Path(
-        ...,
-        gt=0,
-        description="Unique tracked staff ID",
-    ),
-
-    target_date: date = Path(
-        ...,
-        description="Tracking date (YYYY-MM-DD)",
-    ),
-
+async def get_single_live_route(
+    personTracked: int = Path(..., gt=0, description="Tracked person/employee ID"),
+    target_date: date = Query(..., description="Target date (YYYY-MM-DD)"),
     db: AsyncSession = Depends(get_db),
-
-) -> LiveRouteResponse:
-
+):
     service = LiveRouteService(db)
-
-    return await service.get_live_route_with_osrm(
+    return await service.get_live_route(
         personTracked=personTracked,
         target_date=target_date,
     )
 
+
 @router.post(
-    "/Live_route/route_&_points",
+    "/live-route/batch",
     response_model=BatchLiveRouteResponse,
     dependencies=[Depends(verify_api_key)],
     status_code=status.HTTP_200_OK,
     summary="Get live routes for multiple tracked employees on a target date",
     description="""
-        ### Get Live Tracking Routes for Multiple Tracked Employees API
+    ### Get Live Tracking Routes for Multiple Tracked Employees API
 
-Retrieves the latest generated tracking routes and pending GPS tracking points for multiple field staff members using a list of `personTrackedIds` and the target `planDate`.
-
-**Route Generation Workflow:**
-
-- The backend automatically generates tracking routes on a 15-minute schedule.
-- The API returns the latest generated route information for each requested field staff member.
-- It also returns newly received tracking points that have not yet been included in the latest generated routes.
-
-**Frontend Live Route Handling:**
-
-Since route generation runs every 15 minutes, recent tracking points may not yet be included in the generated routes.
-
-The frontend can use the returned pending tracking points and `osrm_coordinates` to request route processing through the OSRM service and temporarily display recent movements on the map.
+Retrieves the latest generated tracking routes and map layers for multiple field staff members using a list of `personTrackedIds` and the target `target_date`.
 
 **Response Components:**
 
 For each requested field staff member:
-- `Route`: Latest generated route information and GeoJSON route geometry.
-- `osrm_coordinates`: Coordinate data provided for frontend OSRM route processing.
-
-Designed for near-real-time monitoring and simultaneous route visualization of multiple LTO field staff members.
-        """,
+- `summary`: Aggregated distance, duration, average speed, offline alerts, and visit summary.
+- `layers`: Map layers including `route`, `tracking_current`, `open_offline`, and `submit_locations`.
+    """,
 )
-async def get_live_routes_batch(
+async def get_batch_live_routes(
     payload: BatchLiveRouteRequest,
-    request: Request,
-    db: Annotated[AsyncSession, Depends(get_db)],
-) -> BatchLiveRouteResponse:
-    request_id = getattr(request.state, "request_id", None)
-    service = LiveRouteService(db=db)
-
-    try:
-        routes = await service.get_live_routes_for_employees_with_osrm(
-            person_tracked_ids=payload.personTrackedIds,
-            target_date=payload.targetDate,
-        )
-        return BatchLiveRouteResponse(
-            targetDate=payload.targetDate,
-            totalCount=len(routes),
-            items=routes,
-        )
-    except HTTPException:
-        raise
-    except SQLAlchemyError as exc:
-        logger.exception(
-            "Database error fetching live routes",
-            extra={
-                "request_id": request_id,
-                "target_date": str(payload.targetDate),
-                "employee_count": len(payload.personTrackedIds),
-            },
-        )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database unavailable while retrieving live routes",
-        ) from exc
-    except Exception as exc:
-        logger.exception(
-            "Unexpected error fetching live routes",
-            extra={
-                "request_id": request_id,
-                "target_date": str(payload.targetDate),
-                "employee_count": len(payload.personTrackedIds),
-            },
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to retrieve live routes",
-        ) from exc
+    db: AsyncSession = Depends(get_db),
+):
+    service = LiveRouteService(db)
+    return await service.get_batch_live_routes(
+        personTrackedIds=payload.personTrackedIds,
+        target_date=payload.target_date,
+    )
 
 # @router.get("/history/{lto_id}", response_model=List[HistoryPointResponse],
 #             dependencies=[Depends(verify_api_key)])

@@ -3,10 +3,10 @@ from datetime import date, datetime, time, timedelta
 from inspect import isawaitable
 import logging
 from zoneinfo import ZoneInfo
-from sqlalchemy import select
+from sqlalchemy import select, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
-from app.core.constants import StopStatus, TrackingMovementStatus
+from app.core.constants import StopStatus, TrackingMovementStatus, SusipciousCulprit
 from app.models.field_visit import FieldVisit
 from app.models.stops import LitDelayOfflineTracking
 from app.repositories.stop_repo.stop_repository import StopRepository
@@ -17,6 +17,7 @@ from app.services.distance_service import DistanceService
 from app.services.suspicious_clients_service.suspicious_client import (
     SuspiciousClientDetectionService,
 )
+from app.repositories.suspicious_clients.suspicious_repository import SuspiciousRepository
 from app.utils.datetime import to_myanmar_naive, get_myanmar_day_range
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ class StopDetectionService:
         self.distance_service = DistanceService()
         self.osrm_service = OSRMService()
         self.suspicious_service = SuspiciousClientDetectionService(db)
+        self.suspi_repo = SuspiciousRepository(db)
 
     @staticmethod
     def _get_person_id(point) -> int:
@@ -162,13 +164,17 @@ class StopDetectionService:
     # =================================================================
     async def detect_active_stops(self):
         """
-        Main stop detection entry point:
-        1. Get latest tracking points.
-        2. Process existing open stops.
-        3. Detect new stops when no open stop exists.
-        4. Enrich closed stops using photo/submission events.
-        5. Detect and score suspicious clients around closed stops.
+        Main stop detection entry point.
+
+        Workflow:
+            1. Retrieve latest tracking points.
+            2. Process existing open stops.
+            3. Detect new stops.
+            4. Enrich closed stops.
+            5. Detect suspicious clients for pending closed stops.
+            6. Commit all successful processing.
         """
+
         latest_points = await self.history_repo.get_today_histories()
 
         logger.info(
@@ -176,43 +182,96 @@ class StopDetectionService:
             len(latest_points),
         )
 
+        processed_count = 0
+        failed_count = 0
+
         for latest_point in latest_points:
+
             personTracked = self._get_person_id(latest_point)
 
             try:
-                open_stop = await self.stop_repo.get_open_stop(personTracked)
 
-                if open_stop:
-                    await self._process_open_stop(
-                        open_stop=open_stop,
-                        latest_point=latest_point,
+                async with self.db.begin_nested():
+
+                    # -----------------------------------------
+                    # STEP 1: Find existing open stop
+                    # -----------------------------------------
+
+                    open_stop = await self.stop_repo.get_open_stop(
+                        personTracked
                     )
-                else:
-                    await self._detect_stops_for_day(
-                        latest_point=latest_point,
+
+                    # -----------------------------------------
+                    # STEP 2: Process existing or detect new stop
+                    # -----------------------------------------
+
+                    if open_stop:
+
+                        await self._process_open_stop(
+                            open_stop=open_stop,
+                            latest_point=latest_point,
+                        )
+
+                    else:
+
+                        await self._detect_stops_for_day(
+                            latest_point=latest_point,
+                        )
+
+                    # -----------------------------------------
+                    # STEP 3: Enrich closed stops
+                    # -----------------------------------------
+
+                    await self._enrich_closed_stops(
+                        personTracked=personTracked,
+                        reference_time=latest_point.dtTracked,
                     )
 
-                # Enrich CLOSED stops with photo/submission info
-                await self._enrich_closed_stops(
-                    personTracked=personTracked,
-                    reference_time=latest_point.dtTracked,
-                )
+                    # -----------------------------------------
+                    # STEP 4: Detect suspicious clients
+                    # -----------------------------------------
 
-                # Detect & upsert suspicious clients for today's CLOSED stops
-                await self._detect_suspicious_clients_for_stops(
-                    personTracked=personTracked,
-                    reference_time=latest_point.dtTracked,
-                )
+                    await self._detect_suspicious_clients_for_stops(
+                        personTracked=personTracked,
+                        reference_time=latest_point.dtTracked,
+                    )
 
-            except Exception as exc:
+                    processed_count += 1
+
+            except Exception:
+
+                failed_count += 1
+
                 logger.exception(
-                    "Stop detection failed for LTO=%s: %s",
+                    "Stop detection failed for LTO=%s",
                     personTracked,
-                    exc,
                 )
 
-        await self.db.commit()
-        logger.info("Stop detection completed")
+        # -----------------------------------------
+        # STEP 5: Commit transaction
+        # -----------------------------------------
+
+        try:
+
+            await self.db.commit()
+
+        except Exception:
+
+            await self.db.rollback()
+
+            logger.exception(
+                "Stop detection transaction commit failed."
+            )
+
+            raise
+
+        logger.info(
+            "Stop detection completed. "
+            "LTO total=%s success=%s failed=%s",
+            len(latest_points),
+            processed_count,
+            failed_count,
+        )
 
     async def _process_open_stop(
         self,
@@ -761,62 +820,166 @@ class StopDetectionService:
         reference_time: datetime,
     ) -> None:
         """
-        Run suspicious client detection for all CLOSED stops of the given LTO
+        Detect suspicious clients around unprocessed CLOSED STOP events
         within the current Myanmar calendar day.
+
+        Processing:
+            1. Retrieve pending CLOSED STOP events.
+            2. Lock records to prevent concurrent processing.
+            3. Validate GPS coordinates.
+            4. Execute POINT-based suspicious detection.
+            5. Mark successful records as DONE.
+
+        Failed detections remain PENDING for retry.
+
+        Transaction:
+            No commit. The caller manages the transaction.
         """
+
         day_start, day_end = get_myanmar_day_range(reference_time)
+        raw_mode = await self.suspi_repo._get_staff_travel_mode(
+                                        planBy=personTracked,
+                                         planDate=reference_time.date(),
+                                    )
 
         stmt = (
             select(LitDelayOfflineTracking)
             .where(
-                LitDelayOfflineTracking.personTracked == personTracked,
-                LitDelayOfflineTracking.eventType == "STOP",
-                LitDelayOfflineTracking.status == "CLOSED",
-                LitDelayOfflineTracking.endTime.is_not(None),
-                LitDelayOfflineTracking.startTime >= day_start,
-                LitDelayOfflineTracking.startTime < day_end,
-                LitDelayOfflineTracking.latitude.is_not(None),
-                LitDelayOfflineTracking.longitude.is_not(None),
-                LitDelayOfflineTracking.duration_sec > 0,
+                and_(
+                    LitDelayOfflineTracking.personTracked == personTracked,
+                    LitDelayOfflineTracking.eventType == "STOP",
+                    LitDelayOfflineTracking.status == "CLOSED",
+                    LitDelayOfflineTracking.endTime.is_not(None),
+
+                    LitDelayOfflineTracking.startTime >= day_start,
+                    LitDelayOfflineTracking.startTime < day_end,
+
+                    LitDelayOfflineTracking.latitude.is_not(None),
+                    LitDelayOfflineTracking.longitude.is_not(None),
+
+                    LitDelayOfflineTracking.duration_sec > 0,
+
+                    or_(
+                        LitDelayOfflineTracking.suspiciousDetectionStatus.is_(None),
+                        LitDelayOfflineTracking.suspiciousDetectionStatus != "DONE",
+                    ),
+                )
             )
-            .order_by(LitDelayOfflineTracking.startTime.asc())
+            .order_by(
+                LitDelayOfflineTracking.startTime.asc(),
+                LitDelayOfflineTracking.id.asc(),
+            )
+            .with_for_update(skip_locked=True)
         )
 
         result = await self.db.execute(stmt)
-        closed_stops = result.scalars().all()
+        pending_stops = result.scalars().all()
 
-        for stop in closed_stops:
+        if not pending_stops:
+            logger.debug(
+                "No pending suspicious STOP detections. LTO=%s date=%s",
+                personTracked,
+                reference_time.date(),
+            )
+            return
+
+        success_count = 0
+        failed_count = 0
+
+        for stop in pending_stops:
+
             try:
-                visit_date = stop.startTime.date()
+                # -----------------------------------------
+                # STEP 1: Validate coordinates
+                # -----------------------------------------
+
+                latitude = float(stop.latitude)
+                longitude = float(stop.longitude)
+
+                if not -90 <= latitude <= 90:
+                    raise ValueError(
+                        f"Invalid latitude: {latitude}"
+                    )
+
+                if not -180 <= longitude <= 180:
+                    raise ValueError(
+                        f"Invalid longitude: {longitude}"
+                    )
+
+                if stop.duration_sec <= 0:
+                    raise ValueError(
+                        f"Invalid stop duration: {stop.duration_sec}"
+                    )
+
+                
+
+                # -----------------------------------------
+                # STEP 2: Build detection request
+                # -----------------------------------------
 
                 payload = SuspiciousClientDetectRequest(
                     personId=stop.personTracked,
-                    visitDate=visit_date,
+                    visitDate=stop.startTime.date(),
                     feature_id=stop.id,
                     feature_type="POINT",
-                    latitude=stop.latitude,
-                    longitude=stop.longitude,
+                    latitude=latitude,
+                    longitude=longitude,
                     delay_time=float(stop.duration_sec),
+                    sourceFeature=SusipciousCulprit.STOP_POINT.value,
+                    travelMode= raw_mode
                 )
 
-                detect_result = await self.suspicious_service.detect_and_save(
-                    payload=payload,
-                    auto_commit=False,
-                )
+                # -----------------------------------------
+                # STEP 3: Execute detection in savepoint
+                # -----------------------------------------
+
+                async with self.db.begin_nested():
+
+                    detect_result = await self.suspicious_service.detect_and_save(
+                        payload=payload,
+                        auto_commit=False,
+                    )
+
+                    # -------------------------------------
+                    # STEP 4: Mark successfully processed
+                    # -------------------------------------
+
+                    stop.suspiciousDetectionStatus = "DONE"
+
+                    stop.suspiciousDetectedAt = (
+                        datetime.now(TIMEZONE).replace(tzinfo=None)
+                    )
+
+                    await self.db.flush()
+
+                success_count += 1
 
                 logger.info(
-                    "Suspicious client scan for stop id=%s LTO=%s: "
-                    "candidates=%s created=%s updated=%s",
+                    "STOP suspicious detection completed. "
+                    "stop_id=%s LTO=%s candidates=%s created=%s updated=%s",
                     stop.id,
                     personTracked,
-                    detect_result["candidateCount"],
-                    detect_result["createdCount"],
-                    detect_result["updatedCount"],
+                    detect_result.get("candidateCount", 0),
+                    detect_result.get("createdCount", 0),
+                    detect_result.get("updatedCount", 0),
                 )
 
             except Exception:
+
+                failed_count += 1
+
                 logger.exception(
-                    "Failed suspicious client detection for stop id=%s LTO=%s",
+                    "STOP suspicious detection failed. "
+                    "stop_id=%s LTO=%s. Record remains eligible for retry.",
                     stop.id,
                     personTracked,
                 )
+
+        logger.info(
+            "STOP suspicious detection summary. "
+            "LTO=%s total=%s success=%s failed=%s",
+            personTracked,
+            len(pending_stops),
+            success_count,
+            failed_count,
+        )

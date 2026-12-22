@@ -6,12 +6,15 @@ from fastapi import (
     HTTPException,
     Query
 )
+import logging
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.services.replay.tracking_replay_service import (
     TrackingReplayService
 )
 from app.core.security import verify_api_key
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/tracking",
@@ -42,67 +45,37 @@ Designed for historical movement analysis, route reconstruction, and playback of
     """,
 )
 async def get_tracking_route_replay(
-
     personTracked: int,
-
     replayDate: date,
-
-    interval_seconds: int = Query(
-        default=10,
-        ge=1,
-        le=120
-    ),
-
-    max_gap_seconds: int = Query(
-        default=300,
-        ge=1
-    ),
-
-    db: AsyncSession = Depends(get_db)
-
+    interval_seconds: int = Query(default=10, ge=1, le=120),
+    db: AsyncSession = Depends(get_db),
 ):
-
     try:
-
         service = TrackingReplayService(db)
-
         data = await service.generate_replay(
-
             person_tracked=personTracked,
-
             replay_date=replayDate,
-
             interval_seconds=interval_seconds,
-
-            max_gap_seconds=max_gap_seconds
         )
 
         if not data["replay"]["points"]:
-
-            raise HTTPException(
-                status_code=404,
-                detail="No tracking records found."
-            )
+            raise HTTPException(status_code=404, detail="No tracking records found.")
 
         return {
             "success": True,
             "message": "Tracking route replay generated successfully",
-            "data": data
+            "data": data,
         }
 
     except HTTPException:
         raise
 
     except ValueError as exc:
-
-        raise HTTPException(
-            status_code=400,
-            detail=str(exc)
-        )
+        raise HTTPException(status_code=400, detail=str(exc))
 
     except Exception as exc:
-
+        logger.exception("Failed to generate tracking route replay")
         raise HTTPException(
             status_code=500,
-            detail="Failed to generate tracking route replay."
+            detail="Failed to generate tracking route replay.",
         ) from exc

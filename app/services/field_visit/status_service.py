@@ -52,7 +52,7 @@ def analyze_client_location(
     # 2. Verify Client Location & Final Status
     
     # Both VERIFIED and ACTUAL_HOME use the strict 50m radius
-    if home_status in {HomeLocationStatus.VERIFIED, HomeLocationStatus.ACTUAL_HOME}:
+    if home_status in {HomeLocationStatus.HOME}:
         if home_photo_distance_m is not None and home_photo_distance_m <= settings.LOCATION_HOME_RADIUS_M:
             visit_status = VisitVerificationStatus.VISIT_VERIFIED
             status = CollectionStatus.ACTUAL_LOCATION if submission_status == SubmissionStatus.ON_TIME else CollectionStatus.LATE_SUBMIT

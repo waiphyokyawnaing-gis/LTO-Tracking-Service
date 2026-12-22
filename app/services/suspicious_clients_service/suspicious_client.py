@@ -545,7 +545,7 @@ class SuspiciousClientDetectionService:
         # Spatial evidence (40)
         osrm_time_score = (
             self.score_model._score_osrm_travel_time(
-                osrm_duration_sec
+                osrm_duration_sec, delay_time_sec
             )
         )
 
@@ -683,7 +683,6 @@ class SuspiciousClientDetectionService:
     # =========================================================
     # 11. UPDATE EXISTING RECORD
     # =========================================================
-
     @staticmethod
     def _update_suspicious_record(
         record: LTOSuspiciousClient,
@@ -693,14 +692,60 @@ class SuspiciousClientDetectionService:
         scores: dict[str, Any],
         reason: dict,
         now: datetime,
-    ) -> None:
+    ) -> str:
+        """
+        Update an existing suspicious-client record according to
+        suspicion score and review status.
+
+        Returns:
+            SKIP:
+                Score < 40, or new score is not higher than
+                the existing unreviewed score.
+
+            UPDATE:
+                Existing record is unreviewed and new score is higher.
+
+            INSERT_NEW:
+                Existing record has already been reviewed.
+                Caller must insert a new record.
+        """
+
+        MIN_SUSPICION_SCORE = 40.0
+
+        new_score = float(scores["total_score"])
+
+        # -------------------------------------------------
+        # STEP 1: Minimum suspicion threshold
+        # -------------------------------------------------
+
+        if new_score < MIN_SUSPICION_SCORE:
+            return "SKIP"
+
+        # -------------------------------------------------
+        # STEP 2: Check review status
+        # -------------------------------------------------
+
+        if record.reviewedBy is not None:
+            return "INSERT_NEW"
+
+        # -------------------------------------------------
+        # STEP 3: Compare existing and new suspicion scores
+        # -------------------------------------------------
+
+        existing_score = float(record.suspicion_score or 0)
+
+        if new_score <= existing_score:
+            return "SKIP"
+
+        # -------------------------------------------------
+        # STEP 4: Update existing unreviewed record
+        # -------------------------------------------------
 
         record.homeLatitude = contract.homeLatitude
         record.homeLongitude = contract.homeLongitude
 
-        record.SourceType = SuspiciousClientDetectionService._normalize_feature_type(
-            payload.feature_type
-        )
+        record.SourceType = payload.sourceFeature
+
         record.SourceId = payload.feature_id
 
         record.spentTimeSec = payload.delay_time
@@ -717,39 +762,22 @@ class SuspiciousClientDetectionService:
         record.isOnRoute = scores["is_on_route"]
         record.wasPlanned = scores["was_planned"]
 
-        record.distanceScore = scores[
-            "nearest_dist_score"
-        ]
+        record.distanceScore = scores["nearest_dist_score"]
+        record.durationScore = scores["osrm_time_score"]
+        record.paymentDueScore = scores["payment_due_score"]
+        record.visitHistoryScore = scores["visit_history_score"]
+        record.priorityScore = scores["priority_score"]
 
-        record.durationScore = scores[
-            "osrm_time_score"
-        ]
-
-        record.paymentDueScore = scores[
-            "payment_due_score"
-        ]
-
-        record.visitHistoryScore = scores[
-            "visit_history_score"
-        ]
-
-        record.priorityScore = scores[
-            "priority_score"
-        ]
-
-        record.suspicion_score = scores[
-            "total_score"
-        ]
-
-        record.suspicion_level = scores[
-            "suspicion_level"
-        ]
+        record.suspicion_score = new_score
+        record.suspicion_level = scores["suspicion_level"]
 
         record.suspicionReason = reason
 
         record.algorithmVersion = ALGORITHM_VERSION
 
         record.updated_at = now
+
+        return "UPDATE"
 
     # =========================================================
     # 12. CREATE NEW RECORD
@@ -776,9 +804,7 @@ class SuspiciousClientDetectionService:
             homeLatitude=contract.homeLatitude,
             homeLongitude=contract.homeLongitude,
 
-            SourceType=SuspiciousClientDetectionService._normalize_feature_type(
-                payload.feature_type
-            ),
+            SourceType=payload.sourceFeature,
             SourceId=payload.feature_id,
 
             spentTimeSec=payload.delay_time,
@@ -1146,11 +1172,21 @@ class SuspiciousClientDetectionService:
 
                 existing_record = existing_by_case.get(
                     case_id
-                )
+                )        
+                
+                # -------------------------------------------------
+                # STEP 10: Evaluate and save suspicious records
+                # -------------------------------------------------
+
+                new_score = float(scores.get("total_score") or 0)
+
+                # Rule 1: Ignore scores below the minimum threshold
+                if new_score < settings.MIN_SUSPICION_SCORE:
+                    continue
 
                 if existing_record is not None:
 
-                    self._update_suspicious_record(
+                    action = self._update_suspicious_record(
                         record=existing_record,
                         contract=contract,
                         payload=payload,
@@ -1160,16 +1196,21 @@ class SuspiciousClientDetectionService:
                         now=now,
                     )
 
-                    saved_records.append(
-                        existing_record
-                    )
+                    # ---------------------------------------------
+                    # Existing record updated successfully
+                    # ---------------------------------------------
+                    if action == "UPDATE":
 
-                    updated_count += 1
+                        saved_records.append(existing_record)
+                        updated_count += 1
 
-                else:
+                    # ---------------------------------------------
+                    # Existing record was reviewed.
+                    # Preserve it and create a new record.
+                    # ---------------------------------------------
+                    elif action == "INSERT_NEW":
 
-                    new_record = (
-                        self._create_suspicious_record(
+                        new_record = self._create_suspicious_record(
                             person_id=person_id,
                             visit_date=visit_date,
                             case_id=case_id,
@@ -1180,18 +1221,54 @@ class SuspiciousClientDetectionService:
                             reason=reason,
                             now=now,
                         )
+
+                        self.db.add(new_record)
+
+                        saved_records.append(new_record)
+
+                        # Update cache to point to the newly created record
+                        existing_by_case[case_id] = new_record
+
+                        created_count += 1
+
+                    # ---------------------------------------------
+                    # New score is not higher than existing score
+                    # Nothing to save
+                    # ---------------------------------------------
+                    elif action == "SKIP":
+                        continue
+
+                    else:
+                        raise ValueError(
+                            f"Unexpected suspicious record action: {action}"
+                        )
+
+                else:
+
+                    # ---------------------------------------------
+                    # No existing record: create a new one
+                    # ---------------------------------------------
+                    new_record = self._create_suspicious_record(
+                        person_id=person_id,
+                        visit_date=visit_date,
+                        case_id=case_id,
+                        contract=contract,
+                        payload=payload,
+                        nearest_distance_m=nearest_distance_m,
+                        scores=scores,
+                        reason=reason,
+                        now=now,
                     )
 
                     self.db.add(new_record)
 
-                    saved_records.append(
-                        new_record
-                    )
+                    saved_records.append(new_record)
 
                     # Keep local cache synchronized
                     existing_by_case[case_id] = new_record
 
                     created_count += 1
+
 
             # -------------------------------------------------
             # STEP 11: Commit or flush

@@ -8,7 +8,7 @@ class RuntimeSettings:
     USE_FIXED_DATETIME: bool = False
 
     FIXED_DATETIME = datetime(
-        2026, 11, 11, 9, 0, 0,
+        2026, 12, 21, 9, 0, 0,
         tzinfo=ZoneInfo(settings.TIMEZONE)
     )
 

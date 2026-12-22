@@ -1,7 +1,8 @@
-from datetime import datetime, timezone
+from datetime import datetime
 from zoneinfo import ZoneInfo
-from sqlalchemy import Column, Integer, Float, DateTime, String
+from sqlalchemy import Column, Integer, Float, DateTime, String, text
 from app.database import Base
+from sqlalchemy.orm import mapped_column
 from datetime import datetime
 from sqlalchemy import (
     Column,
@@ -73,6 +74,21 @@ class LitDelayOfflineTracking(Base):
     alertType = Column(String(50), nullable=True)
     # severity = Column(String(20), nullable=True)
 
+
+    # ====================================================
+    # Suspi Control
+    # ====================================================
+    suspiciousDetectionStatus = mapped_column(
+        String(20),
+        nullable=False,
+        default="PENDING",
+        server_default=text("'PENDING'"),
+    )
+
+    suspiciousDetectedAt = mapped_column(
+        DateTime(timezone=False),
+        nullable=True,
+    )
     # =====================================================
     # Audit Information
     # =====================================================
