@@ -19,7 +19,6 @@ class OSRMService:
     def __init__(self):
         self.profile = "driving"
         self.trip_url = settings.OSRM_TRIP_URL.rstrip("/")
-        self.base_url = settings.OSRM_BASE_URL.rstrip("/")
         self._session: Optional[requests.Session] = None
 
     def _get_session(self) -> requests.Session:
@@ -520,91 +519,91 @@ class OSRMService:
     # =========================================================
     # 4. TRIP API
     # =========================================================
-    def simple_trip(
-        self,
-        coordinates: List[Tuple[float, float]],
-    ) -> Dict[str, Any]:
-        trip_coordinates = self._deduplicate_coordinates(coordinates)
-        if len(trip_coordinates) < 2:
-            raise ValueError("At least 2 distinct coordinates are required for OSRM trip")
+    # def simple_trip(
+    #     self,
+    #     coordinates: List[Tuple[float, float]],
+    # ) -> Dict[str, Any]:
+    #     trip_coordinates = self._deduplicate_coordinates(coordinates)
+    #     if len(trip_coordinates) < 2:
+    #         raise ValueError("At least 2 distinct coordinates are required for OSRM trip")
 
-        if len(trip_coordinates) > self.MAX_TRIP_WAYPOINTS:
-            raise ValueError(
-                f"OSRM Trip supports a maximum of {self.MAX_TRIP_WAYPOINTS} coordinates per request"
-            )
+    #     if len(trip_coordinates) > self.MAX_TRIP_WAYPOINTS:
+    #         raise ValueError(
+    #             f"OSRM Trip supports a maximum of {self.MAX_TRIP_WAYPOINTS} coordinates per request"
+    #         )
 
-        session = self._get_session()
-        coordinates_str = ";".join(f"{lon},{lat}" for lon, lat in trip_coordinates)
-        url = f"{self.trip_url}/v1/{self.profile}/{coordinates_str}"
+    #     session = self._get_session()
+    #     coordinates_str = ";".join(f"{lon},{lat}" for lon, lat in trip_coordinates)
+    #     url = f"{self.trip_url}/v1/{self.profile}/{coordinates_str}"
 
-        params = {
-            "roundtrip": "false",
-            "source": "first",
-            "destination": "last",
-            "overview": "full",
-            "geometries": "geojson",
-            "steps": "false",
-        }
+    #     params = {
+    #         "roundtrip": "false",
+    #         "source": "first",
+    #         "destination": "last",
+    #         "overview": "full",
+    #         "geometries": "geojson",
+    #         "steps": "false",
+    #     }
 
-        response = session.get(url, params=params, timeout=120)
-        response.raise_for_status()
-        data = response.json()
+    #     response = session.get(url, params=params, timeout=120)
+    #     response.raise_for_status()
+    #     data = response.json()
 
-        if data.get("code") != "Ok" or not data.get("trips"):
-            raise ValueError(f"OSRM trip failed with code: {data.get('code')}")
+    #     if data.get("code") != "Ok" or not data.get("trips"):
+    #         raise ValueError(f"OSRM trip failed with code: {data.get('code')}")
 
-        trip = data["trips"][0]
-        geom_coords = trip.get("geometry", {}).get("coordinates", [])
-        if len(geom_coords) < 2:
-            raise ValueError("OSRM trip returned empty geometry")
+    #     trip = data["trips"][0]
+    #     geom_coords = trip.get("geometry", {}).get("coordinates", [])
+    #     if len(geom_coords) < 2:
+    #         raise ValueError("OSRM trip returned empty geometry")
 
-        waypoints = data.get("waypoints", [])
-        optimized_order = [
-            original_idx
-            for original_idx, _ in sorted(
-                enumerate(waypoints),
-                key=lambda item: item[1].get("waypoint_index", 0),
-            )
-        ]
+    #     waypoints = data.get("waypoints", [])
+    #     optimized_order = [
+    #         original_idx
+    #         for original_idx, _ in sorted(
+    #             enumerate(waypoints),
+    #             key=lambda item: item[1].get("waypoint_index", 0),
+    #         )
+    #     ]
 
-        return {
-            "distance": float(trip.get("distance", 0.0)),
-            "duration": float(trip.get("duration", 0.0)),
-            "geometry": {
-                "type": "LineString",
-                "coordinates": [(float(c[0]), float(c[1])) for c in geom_coords],
-            },
-            "waypoints": waypoints,
-            "optimized_order": optimized_order,
-        }
+    #     return {
+    #         "distance": float(trip.get("distance", 0.0)),
+    #         "duration": float(trip.get("duration", 0.0)),
+    #         "geometry": {
+    #             "type": "LineString",
+    #             "coordinates": [(float(c[0]), float(c[1])) for c in geom_coords],
+    #         },
+    #         "waypoints": waypoints,
+    #         "optimized_order": optimized_order,
+    #     }
 
-    def find_trip(
-        self,
-        coordinates: List[Tuple[float, float]],
-        headings: Optional[List[Optional[float]]] = None,
-        accuracies: Optional[List[Optional[float]]] = None,
-    ) -> Dict[str, Any]:
-        if len(coordinates) < 2:
-            raise ValueError("At least 2 coordinates are required for find_trip")
+    # def find_trip(
+    #     self,
+    #     coordinates: List[Tuple[float, float]],
+    #     headings: Optional[List[Optional[float]]] = None,
+    #     accuracies: Optional[List[Optional[float]]] = None,
+    # ) -> Dict[str, Any]:
+    #     if len(coordinates) < 2:
+    #         raise ValueError("At least 2 coordinates are required for find_trip")
 
-        clean_coords, clean_accs, clean_headings = self._filter_gps_drift(
-            coordinates=coordinates,
-            accuracies=accuracies,
-            headings=headings,
-            min_distance_m=15.0,
-            max_accuracy_m=100.0,
-        )
+    #     clean_coords, clean_accs, clean_headings = self._filter_gps_drift(
+    #         coordinates=coordinates,
+    #         accuracies=accuracies,
+    #         headings=headings,
+    #         min_distance_m=15.0,
+    #         max_accuracy_m=100.0,
+    #     )
 
-        snapped_coordinates = self.snap_points(
-            coordinates=clean_coords,
-            headings=clean_headings,
-            accuracies=clean_accs,
-        )
+    #     snapped_coordinates = self.snap_points(
+    #         coordinates=clean_coords,
+    #         headings=clean_headings,
+    #         accuracies=clean_accs,
+    #     )
 
-        result = self.simple_trip(snapped_coordinates)
-        result["method"] = "drift_filtered_snap_then_trip"
-        result["snapped_coordinates"] = snapped_coordinates
-        return result
+    #     result = self.simple_trip(snapped_coordinates)
+    #     result["method"] = "drift_filtered_snap_then_trip"
+    #     result["snapped_coordinates"] = snapped_coordinates
+    #     return result
 
     # =========================================================
     # 5. HYBRID ROUTE WITH CHUNKING & RECURSIVE ISOLATION
